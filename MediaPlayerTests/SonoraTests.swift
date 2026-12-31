@@ -9,6 +9,7 @@ import SonoraKit
 import AVFoundation
 import Foundation
 import Testing
+import Synchronization
 @testable import PlayerApp
 
 @MainActor
@@ -31,6 +32,18 @@ private func makeTestCover(width: Int = 2) throws -> Data {
 #endif
 }
 
+private final class SeekRecorder: AVPlayer, @unchecked Sendable {
+    let calls = Mutex<[(CMTime, CMTime, CMTime)]>([])
+
+    override func seek(to time: CMTime) {
+        calls.withLock { $0.append((time, .positiveInfinity, .positiveInfinity)) }
+    }
+
+    override func seek(to time: CMTime, toleranceBefore: CMTime, toleranceAfter: CMTime) {
+        calls.withLock { $0.append((time, toleranceBefore, toleranceAfter)) }
+    }
+}
+
 @MainActor
 private final class FakeMusicSource: SonoraSource {
     var tracks: [SonoraTrack]
@@ -47,6 +60,16 @@ private final class FakeMusicSource: SonoraSource {
     var pausePicture = false
     var artGate: CheckedContinuation<Void, Never>?
     var offline = false
+    var expireDuringRequest = false
+
+    private func checkRequest() throws {
+        if expireDuringRequest {
+            active = false
+            throw SonoraFailure.localSessionExpired
+        }
+    }
+
+    var recording: Data?
     var short = false
     var limited = false
     var slowArt = false
@@ -59,7 +82,9 @@ private final class FakeMusicSource: SonoraSource {
 
     func transfer(_ track: SonoraTrack, write: @MainActor (Data) throws -> Void) async throws {
         transferCount += 1
+        if let recording { try write(recording); return }
         try write(Data("fLaC".utf8))
+        try checkRequest()
         if blockedTransfer { await withCheckedContinuation { gate = $0 } }
         if !short { try write(Data(repeating: 0, count: Int(track.size) - 4)) }
     }
@@ -98,12 +123,14 @@ private final class FakeMusicSource: SonoraSource {
     }
     func library() async throws -> [SonoraTrack] {
         requests.append("library")
+        try checkRequest()
         if offline { throw URLError(.notConnectedToInternet) }
         if rejectLibrary { throw SonoraFailure.signInRequired }
         return limited ? Array(tracks.dropFirst()) : tracks
     }
     func prepare(_ track: SonoraTrack) async throws -> AVPlayerItem {
         requests.append(track.id)
+        try checkRequest()
         if simulatedStream {
             let asset = AVMutableComposition()
             asset.insertEmptyTimeRange(CMTimeRange(start: .zero, duration: CMTime(seconds: 20, preferredTimescale: 1)))
@@ -128,6 +155,7 @@ private final class FakeMusicSource: SonoraSource {
     func artwork(_ track: SonoraTrack) async throws -> Data? {
         guard active else { throw SonoraFailure.signInRequired }
         artworkCalls += 1
+        try checkRequest()
         artworkIDs.append(track.cover)
         if let artworkFailure { throw artworkFailure }
         let reply = picture
@@ -1019,6 +1047,47 @@ struct SonoraTests {
         #expect(SharedCatalog.groups(rows, byArtist: true).map(\.songs.count) == [4])
     }
 
+    @Test(arguments: ["batch", "single", "stream", "library", "artwork"])
+    func expiryAfterSessionCheckKeepsCompletedDownloads(operation: String) async throws {
+        let root = storage()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (model, source, engine) = try fixture(root: root)
+        source.tracks = try edition()
+        await model.refresh()
+        let saved = source.tracks[0]
+        await model.download([saved])
+        let file = try #require(model.localFile(saved))
+        let original = try Data(contentsOf: file)
+        source.expireDuringRequest = true
+        switch operation {
+        case "single":
+            await model.download([source.tracks[1]])
+            #expect(source.transferCount == 2)
+        case "batch":
+            await model.download(Array(source.tracks.dropFirst()))
+            #expect(source.transferCount == 2)
+        case "stream": await model.play(source.tracks, at: 1)
+        case "library": await model.refresh()
+        default: _ = await model.cover(source.tracks[2])
+        }
+        #expect(!model.connected)
+        #expect(model.errorMessage?.contains("offline") == true)
+        #expect(model.queue == nil)
+        #expect(engine.currentItem == nil)
+        #expect(model.progress.isEmpty)
+        #expect(model.catalog.map(\.id) == [saved.id])
+        let entries = try FileManager.default.contentsOfDirectory(atPath: root.path)
+        #expect(!entries.contains { $0.hasPrefix(".partial-") })
+        let (offline, server, _) = try fixture(root: root)
+        server.active = false
+        await offline.refresh()
+        #expect(offline.saved.keys.sorted() == [saved.id])
+        #expect(try Data(contentsOf: #require(offline.localFile(saved))) == original)
+        #expect(await offline.cover(saved) != nil)
+        #expect(server.requests.isEmpty)
+        #expect(server.artworkCalls == 0)
+    }
+
     @Test func localExpiryWhileBrowsingDoesNotDeleteSavedFiles() async throws {
         let root = storage()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -1105,6 +1174,50 @@ struct SonoraTests {
         await model.disconnect()
         #expect(model.saved.isEmpty)
         #expect(try fixture(root: root).0.saved.isEmpty)
+    }
+
+    @Test func sliderRequestsAnExactTimeInBothDirections() throws {
+        let player = SeekRecorder()
+        let model = SonoraPlayer(source: try FakeMusicSource(), player: player)
+        model.seek(19.25)
+        model.seek(2.5)
+        let calls = player.calls.withLock { $0 }
+        #expect(calls.map { $0.0.seconds } == [19.25, 2.5])
+        #expect(calls.allSatisfy { $0.1 == .zero && $0.2 == .zero })
+    }
+
+    @Test func savedFLACUsesPreciseTimingWithoutNetwork() async throws {
+        let root = storage()
+        let file = root.appendingPathExtension("flac")
+        defer {
+            try? FileManager.default.removeItem(at: root)
+            try? FileManager.default.removeItem(at: file)
+        }
+        let audio = try AVAudioFile(forWriting: file, settings: [
+            AVFormatIDKey: kAudioFormatFLAC, AVSampleRateKey: 48_000, AVNumberOfChannelsKey: 1
+        ])
+        let buffer = try #require(AVAudioPCMBuffer(pcmFormat: audio.processingFormat, frameCapacity: 48_000))
+        buffer.frameLength = 48_000
+        let samples = try #require(buffer.floatChannelData)[0]
+        for frame in 0..<48_000 { samples[frame] = Float(0.05 * sin(Double(frame) / 30)) }
+        try audio.write(from: buffer)
+        audio.close()
+        let bytes = try Data(contentsOf: file)
+        let (model, source, _) = try fixture(root: root)
+        source.recording = bytes
+        source.tracks = try edition(size: bytes.count)
+        let track = source.tracks[0]
+        await model.refresh()
+        await model.download([track])
+        let (offline, disconnected, player) = try fixture(root: root)
+        disconnected.active = false
+        disconnected.denyAudio = true
+        await offline.play([track], at: 0)
+        let item = try #require(player.currentItem)
+        let precise = try await item.asset.load(.providesPreciseDurationAndTiming)
+        #expect(precise)
+        #expect(disconnected.requests.isEmpty)
+        offline.leave()
     }
 
     @Test func removingLastOfflineSongReleasesPlayerAndQueue() async throws {

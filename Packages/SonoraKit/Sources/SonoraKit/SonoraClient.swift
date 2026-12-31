@@ -33,6 +33,12 @@ public actor SonoraClient {
     return value
   }
 
+  private func requiredSession() throws -> Session {
+    if let rejection { throw rejection }
+    guard let current = try session() else { throw SonoraError.localSessionExpired }
+    return current
+  }
+
   public func isSignedIn() throws -> Bool {
     if let rejection { throw rejection }
     return try session() != nil
@@ -152,7 +158,7 @@ public actor SonoraClient {
     expected: Int = 200, limit: Int, sessionID: UUID? = nil
   ) async throws -> Reply {
     try Task.checkCancellation()
-    guard let current = try session() else { throw SonoraError.signInRequired }
+    let current = try requiredSession()
     if let sessionID, sessionID != current.id { throw CancellationError() }
     var req = Self.request("api/v1/" + path, method: method, token: current.token, body: body)
     for (key, value) in headers { req.setValue(value, forHTTPHeaderField: key) }
@@ -180,7 +186,7 @@ public actor SonoraClient {
 
   public func streamInfo(for track: Track) async throws -> StreamInfo {
     guard Self.validID(track.id) else { throw SonoraError.invalidRequest }
-    guard let sessionID = try session()?.id else { throw SonoraError.signInRequired }
+    let sessionID = try requiredSession().id
     let http = try await api(
       "tracks/" + track.id + "/stream", method: "HEAD", headers: ["Accept-Encoding": "identity"],
       limit: 0, sessionID: sessionID

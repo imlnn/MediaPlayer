@@ -26,6 +26,8 @@ public struct StreamInfo: Sendable, Equatable {
 }
 
 public enum SonoraError: Error, Equatable, Sendable {
+  /// No active local session. Only an explicit server refusal revokes offline access.
+  case localSessionExpired
   case signInRequired, invalidCallback, authenticationInProgress, browserUnavailable
   case invalidRequest, forbidden, notFound, invalidResponse, streamChanged, invalidRange
   case offline, foreignQueue, conflict

@@ -107,8 +107,7 @@ final class SonoraPlayer: ObservableObject {
         try Task.checkCancellation()
         guard session == sessionID else { throw CancellationError() }
         guard valid else {
-            clearSession(purge: false)
-            errorMessage = "Sign in again for S3. Your downloads are available offline."
+            report(SonoraFailure.localSessionExpired)
             throw CancellationError()
         }
     }
@@ -474,9 +473,11 @@ final class SonoraPlayer: ObservableObject {
                 }
             } catch {
                 guard key.revision == artworkRevision else { return nil }
-                if let failure = error as? SonoraFailure, failure == .signInRequired || failure == .forbidden {
-                    report(failure)
+                switch error as? SonoraFailure {
+                case .localSessionExpired, .signInRequired, .forbidden:
+                    report(error)
                     return nil
+                default: break
                 }
             }
         }
@@ -515,7 +516,7 @@ final class SonoraPlayer: ObservableObject {
         isPreparing = true
         errorMessage = nil
         let task = Task {
-            if let file = localFile(current) { return AVPlayerItem(url: file) }
+            if let file = localFile(current) { return try SonoraClient.downloadedItem(at: file) }
             guard connected else { throw SonoraFailure.offline }
             try await checkLocalSession()
             return try await source.prepare(current)
@@ -615,12 +616,17 @@ final class SonoraPlayer: ObservableObject {
 
     func seek(_ seconds: TimeInterval) {
         let position = PlaybackProgress.normalizedTime(seconds, duration: duration)
-        player.seek(to: CMTime(seconds: position, preferredTimescale: 600))
+        let time = CMTime(seconds: position, preferredTimescale: 600)
+        player.seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero)
     }
 
     private func report(_ error: Error) {
         guard !(error is CancellationError) else { return }
         switch error as? SonoraFailure {
+        case .localSessionExpired:
+            clearSession(purge: false)
+            errorMessage = saved.isEmpty ? "Sign in again for S3."
+                : "Sign in again for S3. Your downloads are available offline."
         case .signInRequired:
             clearSession()
             errorMessage = "Your session expired. Sign in again with Clavis ID."

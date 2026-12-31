@@ -3,11 +3,22 @@ import ObjectiveC
 import UniformTypeIdentifiers
 
 extension SonoraClient {
-  /// Creates an item for local playback. The app owns the player and audio session.
+  // Estimated byte offsets can land in a different frame on variable bitrate FLACs.
+  private static func audioAsset(_ url: URL) -> AVURLAsset {
+    AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
+  }
+
+  /// Play a previously downloaded original without requesting a session or network access.
+  @MainActor public static func downloadedItem(at url: URL) throws -> AVPlayerItem {
+    guard url.isFileURL else { throw SonoraError.invalidRequest }
+    return AVPlayerItem(asset: audioAsset(url))
+  }
+
+  /// Creates a streaming item. The app owns the player and audio session.
   @MainActor public func playerItem(for track: Track) async throws -> AVPlayerItem {
     let info = try await streamInfo(for: track)
     let loader = StreamLoader(client: self, info: info)
-    let asset = AVURLAsset(url: URL(string: "sonorakit://audio/\(UUID().uuidString).flac")!)
+    let asset = Self.audioAsset(URL(string: "sonorakit://audio/\(UUID().uuidString).flac")!)
     asset.resourceLoader.setDelegate(loader, queue: .main)
     // AVAssetResourceLoader holds its delegate weakly. Tie the delegate's
     // lifetime to the asset even if another AVPlayerItem reuses the asset.
