@@ -12,6 +12,9 @@ import SwiftUI
 struct MediaPlayerApp: App {
     @StateObject private var player = MusicPlayerViewModel()
     @StateObject private var library = MusicLibraryViewModel()
+#if os(iOS) || os(macOS)
+    @StateObject private var sonora = SonoraPlayer()
+#endif
     @StateObject private var artworkAccentTheme = ArtworkAccentTheme()
 #if os(macOS)
     // A status item's own AppKit preferences can change as the menu is
@@ -26,6 +29,23 @@ struct MediaPlayerApp: App {
             showsMenuBarPlayer = visible
             UserDefaults.standard.set(visible, forKey: PlayerSettingsKey.showsMenuBarPlayer)
         })
+    }
+
+    private func openSonora() {
+        guard !sonora.isLoading else { return }
+        if sonora.connected {
+            Task { await sonora.refresh() }
+        } else if let window = NSApp.mainWindow ?? NSApp.keyWindow {
+            if !sonora.saved.isEmpty {
+                let alert = NSAlert()
+                alert.messageText = "Replace downloads on this Mac?"
+                alert.informativeText = "Signing in again removes offline copies from the previous session. Cancelling keeps them."
+                alert.addButton(withTitle: "Cancel")
+                alert.addButton(withTitle: "Sign In and Replace Downloads")
+                guard alert.runModal() == .alertSecondButtonReturn else { return }
+            }
+            Task { await sonora.refresh(signingInFrom: window) }
+        }
     }
 
     @StateObject private var mainWindowNavigation = MainWindowNavigation()
@@ -50,11 +70,15 @@ struct MediaPlayerApp: App {
                 ContentView(
                     player: player,
                     library: library,
-                    mainWindowNavigation: mainWindowNavigation
+                    mainWindowNavigation: mainWindowNavigation,
+                    sonora: sonora, onOpenSonora: openSonora
                 )
+                .onChange(of: player.playbackStatus) {
+                    if sonora.isSelected && player.isPlaying { sonora.leave() }
+                }
                 .frame(
-                    minWidth: AppLayout.mainWindowMinimumSize.width,
-                    minHeight: AppLayout.mainWindowMinimumSize.height
+                    minWidth: sonora.hasLibrary ? 680 : AppLayout.mainWindowMinimumSize.width,
+                    minHeight: sonora.hasLibrary ? 420 : AppLayout.mainWindowMinimumSize.height
                 )
             }
             .environmentObject(tagEditor)
@@ -63,11 +87,20 @@ struct MediaPlayerApp: App {
         .windowResizability(.contentMinSize)
         .commands {
             TagEditorCommands(model: tagEditor)
-            PlaybackCommands(player: player, navigation: mainWindowNavigation)
+            PlaybackCommands(
+                player: player, navigation: mainWindowNavigation,
+                sonora: sonora, onOpenSonora: openSonora
+            )
         }
 
         Window("Mini Player", id: MacMiniPlayer.windowID) {
-            MacMiniPlayer(player: player, library: library, navigation: mainWindowNavigation)
+            if sonora.isSelected {
+                SonoraTransport(model: sonora, compact: true)
+                    .padding(16)
+                    .frame(width: 350)
+            } else {
+                MacMiniPlayer(player: player, library: library, navigation: mainWindowNavigation)
+            }
         }
         .windowLevel(.floating)
         .windowResizability(.contentSize)
@@ -75,8 +108,13 @@ struct MediaPlayerApp: App {
         .defaultLaunchBehavior(.suppressed)
 
         Window("Quick Search", id: QuickSearchView.windowID) {
-            QuickSearchView(library: library, player: player)
-                .environmentObject(artworkAccentTheme)
+            if sonora.hasLibrary {
+                SharedQuickSearch(library: library, player: player, sonora: sonora)
+                    .environmentObject(artworkAccentTheme)
+            } else {
+                QuickSearchView(library: library, player: player)
+                    .environmentObject(artworkAccentTheme)
+            }
         }
         .windowResizability(.contentSize)
         .defaultPosition(.center)
@@ -84,7 +122,13 @@ struct MediaPlayerApp: App {
         .defaultLaunchBehavior(.suppressed)
 
         MenuBarExtra("Trackfold", systemImage: "waveform", isInserted: menuBarVisibility) {
-            MacMiniPlayer(player: player, library: library, navigation: mainWindowNavigation, inMenuBar: true)
+            if sonora.isSelected {
+                SonoraTransport(model: sonora, compact: true, inMenuBar: true)
+                    .padding(16)
+                    .frame(width: 350)
+            } else {
+                MacMiniPlayer(player: player, library: library, navigation: mainWindowNavigation, inMenuBar: true)
+            }
         }
         .menuBarExtraStyle(.window)
 
@@ -94,12 +138,18 @@ struct MediaPlayerApp: App {
                 theme: artworkAccentTheme,
                 appliesArtworkTint: false
             ) {
-                PlayerWindow(
-                    player: player,
-                    library: library,
-                    mainWindowNavigation: mainWindowNavigation
-                )
-                .windowFullScreenBehavior(.enabled)
+                if sonora.isSelected {
+                    SonoraTransport(model: sonora, compact: true)
+                        .padding(24)
+                        .frame(minWidth: 350, minHeight: 200)
+                } else {
+                    PlayerWindow(
+                        player: player,
+                        library: library,
+                        mainWindowNavigation: mainWindowNavigation
+                    )
+                    .windowFullScreenBehavior(.enabled)
+                }
             }
             .environmentObject(tagEditor)
             .modifier(ArtworkDockIconObserver(player: player, controller: artworkDockIcon))
@@ -128,7 +178,14 @@ struct MediaPlayerApp: App {
 #else
         WindowGroup {
             AppAccentRoot(player: player, theme: artworkAccentTheme) {
+#if os(iOS)
+                ContentView(player: player, library: library, sonora: sonora)
+                    .onChange(of: player.playbackStatus) {
+                        if sonora.isSelected && player.isPlaying { sonora.leave() }
+                    }
+#else
                 ContentView(player: player, library: library)
+#endif
             }
         }
 #endif

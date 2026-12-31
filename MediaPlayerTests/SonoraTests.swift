@@ -203,7 +203,8 @@ struct SonoraTests {
         await model.refresh()
         #expect(!model.connected)
 #if os(iOS)
-        let anchor = UIWindow(frame: .zero)
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let anchor = UIWindow(windowScene: scene)
 #else
         _ = NSApplication.shared
         let anchor = NSWindow(contentRect: .zero, styleMask: .borderless, backing: .buffered, defer: true)

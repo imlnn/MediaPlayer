@@ -20,6 +20,17 @@ struct ContentView: View {
 #if os(macOS)
     @ObservedObject var mainWindowNavigation: MainWindowNavigation
 #endif
+#if os(iOS) || os(macOS)
+    @ObservedObject var sonora: SonoraPlayer
+    @State private var confirmSignOut = false
+#endif
+#if os(macOS)
+    var onOpenSonora: () -> Void = {}
+#elseif os(iOS)
+    @State private var windowReader = SonoraWindowReader.Anchor()
+    @State private var confirmReplacement = false
+    @State private var missingWindow = false
+#endif
     @State private var navigationPath: [LibraryNavigationDestination] = []
     @State private var history = LibraryHistory()
     @State private var isShowingQuickSearch = false
@@ -62,15 +73,76 @@ struct ContentView: View {
 #if os(iOS)
             ZStack(alignment: .bottom) {
                 navigationContent
-                bottomAccessory(bottomSafeAreaInset: bottomSafeAreaInset)
-            }
-#else
-            navigationContent
-                .overlay(alignment: .bottom) {
+                if sonora.isSelected && sonora.current != nil {
+                    SonoraTransport(model: sonora, compact: true)
+                        .padding(.horizontal)
+                        .padding(.vertical, 8)
+                        .padding(.bottom, bottomSafeAreaInset)
+                        .background(.bar)
+                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { bottomAccessoryHeight = $0 }
+                } else {
                     bottomAccessory(bottomSafeAreaInset: bottomSafeAreaInset)
                 }
+            }
+            .background { SonoraWindowReader(anchor: windowReader) }
+            .alert("Can’t open Clavis ID", isPresented: $missingWindow) {
+                Button("OK", role: .cancel) {}
+            } message: { Text("Return to the library and try again.") }
+            .confirmationDialog("Replace downloads on this device?", isPresented: $confirmReplacement, titleVisibility: .visible) {
+                Button("Sign In and Replace Downloads", role: .destructive, action: signIn)
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Signing in again removes offline copies from the previous session. Cancelling keeps them.")
+            }
+#elseif os(macOS)
+            navigationContent
+                .safeAreaInset(edge: .bottom, spacing: 0) {
+                    if sonora.isSelected, sonora.current != nil {
+                        SonoraTransport(model: sonora)
+                            .padding(.horizontal, 22)
+                            .padding(.vertical, 12)
+                            .background(.bar)
+                    }
+                }
+                .overlay(alignment: .bottom) {
+                    if !sonora.isSelected {
+                        bottomAccessory(bottomSafeAreaInset: bottomSafeAreaInset)
+                    }
+                }
+#else
+            navigationContent
 #endif
         }
+#if os(iOS) || os(macOS)
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if let message = sonora.errorMessage {
+                HStack {
+                    Image(systemName: "exclamationmark.circle")
+                    Text(message)
+                    Spacer()
+                    Button("Dismiss", systemImage: "xmark", action: sonora.dismissError)
+                        .labelStyle(.iconOnly)
+                }
+                .padding(10)
+                .background(.bar)
+            }
+        }
+        .task { await sonora.refresh() }
+        .onChange(of: sonora.hasLibrary) {
+            if sonora.hasLibrary {
+                navigationPath = []
+                library.section = .songs
+            }
+        }
+        .confirmationDialog("Sign out of Sonora?", isPresented: $confirmSignOut) {
+            Button("Sign Out and Remove Downloads", role: .destructive) {
+                Task { await sonora.disconnect() }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("This removes downloaded FLACs from this device. Your S3 library stays unchanged.")
+        }
+#endif
 #if os(iOS)
         .sheet(
             isPresented: $isShowingNowPlaying,
@@ -85,7 +157,11 @@ struct ContentView: View {
                 .presentationDragIndicator(.visible)
         }
         .sheet(isPresented: $isShowingQuickSearch) {
-            QuickSearchView(library: library, player: player)
+            if sonora.hasLibrary {
+                SharedQuickSearch(library: library, player: player, sonora: sonora)
+            } else {
+                QuickSearchView(library: library, player: player)
+            }
         }
         .sheet(isPresented: $isShowingSettings) {
             PlayerSettingsView()
@@ -142,6 +218,18 @@ struct ContentView: View {
         }
     }
 
+    @ViewBuilder private var libraryRoot: some View {
+#if os(iOS) || os(macOS)
+        if sonora.hasLibrary && [.songs, .artists, .albums].contains(library.section) {
+            SharedLibraryView(library: library, player: player, sonora: sonora)
+        } else {
+            MusicLibraryView(library: library, player: player)
+        }
+#else
+        MusicLibraryView(library: library, player: player)
+#endif
+    }
+
     private var navigationContent: some View {
         NavigationStack(path: Binding(
             get: { navigationPath },
@@ -151,10 +239,7 @@ struct ContentView: View {
                 navigate(to: next, nativePop: newPath.count < navigationPath.count)
             }
         )) {
-            MusicLibraryView(
-                library: library,
-                player: player
-            )
+            libraryRoot
             .navigationTitle(library.section.title)
             .toolbar {
                 if navigationPath.isEmpty && (history.canGoBack || history.canGoForward) {
@@ -167,7 +252,7 @@ struct ContentView: View {
                 }
 #if os(macOS)
                 ToolbarItemGroup(placement: .primaryAction) {
-                    if library.authorizationStatus == .authorized,
+                    if library.authorizationStatus == .authorized || sonora.hasLibrary,
                        navigationPath.isEmpty {
                         MacLibrarySearchField(text: $library.searchText)
                             .frame(width: 230)
@@ -177,6 +262,7 @@ struct ContentView: View {
                         libraryMenu
                     }
 
+                    sonoraAccount
                     SettingsLink {
                         Label("Settings", systemImage: "gearshape")
                     }
@@ -186,6 +272,11 @@ struct ContentView: View {
                     }
                 }
 #else
+#if os(iOS)
+                ToolbarItem(placement: .topBarLeading) {
+                    sonoraAccount
+                }
+#endif
                 if library.authorizationStatus == .authorized {
                     ToolbarItem(placement: .primaryAction) {
                         libraryMenu
@@ -227,12 +318,65 @@ struct ContentView: View {
 #endif
     }
 
+#if os(iOS)
+    private func signIn() {
+        guard let window = windowReader.view?.window else {
+            missingWindow = true
+            return
+        }
+        Task { await sonora.refresh(signingInFrom: window) }
+    }
+
+    private func onOpenSonora() {
+        if sonora.connected {
+            Task { await sonora.refresh() }
+        } else if sonora.saved.isEmpty {
+            signIn()
+        } else {
+            confirmReplacement = true
+        }
+    }
+#endif
+
+#if os(iOS) || os(macOS)
+    @ViewBuilder private var sonoraAccount: some View {
+        if sonora.isLoading {
+            ProgressView().controlSize(.small).accessibilityLabel("Loading Sonora")
+        } else if sonora.hasLibrary {
+            Menu {
+                Button(sonora.connected ? "Refresh Sonora" : "Sign in to Sonora", action: onOpenSonora)
+                if library.authorizationStatus == .notDetermined {
+                    Button("Connect Music Library") { Task { await library.requestAuthorization() } }
+                } else if library.authorizationStatus == .denied {
+                    Button("Allow Music Access…", action: AppSettingsOpener.open)
+                }
+                Divider()
+                Text(sonora.storageSummary)
+                Button("Sign Out…", role: .destructive) { confirmSignOut = true }
+            } label: {
+                Label(sonora.connected ? "Sonora" : "Offline", systemImage: "person.crop.circle")
+            }
+        } else {
+            Button("Sign in to Sonora", systemImage: "waveform.circle", action: onOpenSonora)
+                .labelStyle(.titleAndIcon)
+                .help("Sign in with Clavis ID")
+        }
+    }
+
+    private var canResumeMusic: Bool { resumesPlaybackOnLaunch && !sonora.isSelected }
+#else
+    private var canResumeMusic: Bool { resumesPlaybackOnLaunch }
+#endif
+
     private func refreshLibrary() {
+#if os(iOS) || os(macOS)
+        if sonora.connected { Task { await sonora.refresh() } }
+#endif
         Task {
             await library.loadLibrary()
             await player.restorePlaybackIfNeeded(
                 from: library.songs,
-                startsPlaying: resumesPlaybackOnLaunch
+                startsPlaying: canResumeMusic
             )
         }
     }
@@ -258,7 +402,7 @@ struct ContentView: View {
         await library.loadIfAuthorized()
         await player.restorePlaybackIfNeeded(
             from: library.songs,
-            startsPlaying: resumesPlaybackOnLaunch
+            startsPlaying: canResumeMusic
         )
     }
 
@@ -414,15 +558,38 @@ struct ContentView: View {
 #endif
 }
 
+#if os(iOS)
+/// The view belongs to the scene that initiated Clavis sign-in, even on iPad.
+private struct SonoraWindowReader: UIViewRepresentable {
+    final class Anchor { weak var view: UIView? }
+    let anchor: Anchor
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.isUserInteractionEnabled = false
+        anchor.view = view
+        return view
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        anchor.view = uiView
+    }
+}
+#endif
+
 #Preview {
 #if os(macOS)
     ContentView(
         player: MusicPlayerViewModel(),
         library: MusicLibraryViewModel(),
-        mainWindowNavigation: MainWindowNavigation()
+        mainWindowNavigation: MainWindowNavigation(),
+        sonora: SonoraPlayer()
     )
     .environmentObject(ArtworkAccentTheme())
     .environmentObject(TagEditorModel())
+#elseif os(iOS)
+    ContentView(player: MusicPlayerViewModel(), library: MusicLibraryViewModel(), sonora: SonoraPlayer())
+        .environmentObject(ArtworkAccentTheme())
 #else
     ContentView(player: MusicPlayerViewModel(), library: MusicLibraryViewModel())
         .environmentObject(ArtworkAccentTheme())

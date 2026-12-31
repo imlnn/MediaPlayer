@@ -1,0 +1,55 @@
+# Sonora in Trackfold on iOS and macOS
+
+Open the library and choose **Sign in to Sonora** in the toolbar. On Mac you can also press ⇧⌘S. Approve access in the Clavis ID browser sheet for [Sonora](https://music.mlnn.me/). It can reuse the browser sign-in. Trackfold keeps its session in Keychain. Signing in, browsing and refreshing leave current playback alone. Apple Music permission is optional. To add Music songs, select **Connect Music Library** from the Sonora account menu or open the Music filter.
+
+The Songs, Albums and Artists views combine both catalogs. Search matches words in the title, artist and album. S3 also supports album artist, genre, label, release year and original year. **All**, **Music**, **S3** and **Downloaded** change the source filter. S3 indicates where a track came from. A checkmark means the original is also available on this device. Choose a song to play. The chosen source builds its own queue. Selecting a Music song pauses Sonora and vice versa. Favorites, playlists, smart collections and tag editing remain Music features. On Mac, the mini player, menu bar and shortcuts control the active source.
+
+## Listening on iPhone
+
+Use the source picker below the search field and the Songs, Albums and Artists menu. Tap a song to start playback. The bottom player lets you pause and skip. Tap the title for seeking, shuffle, repeat and audio output. Sonora uses the iOS playback audio session and background audio mode. If audio activation fails, check your output and tap Play to retry. The account menu lets you refresh S3 independently of Music.
+
+Tap the download arrow beside a song or album. Touch and hold a song to see more actions. Open **Downloaded** for offline listening. Use the account menu to sign out and remove local copies. Neither signing out nor deleting a download changes S3.
+
+## Multi-disc releases
+
+Sonora identifies each release by the exact library folder, including when two editions share a title. The Albums view uses album credits and the first available cover in disc order. Song rows and Artists keep each performer. When tags differ, album details use the first populated value in disc order. Unknown years are hidden. The album queue and offline catalog sort by disc then track, with missing disc numbers treated as disc one. Search limits playback to the visible rows. **Download Album** always saves the complete S3 release, even from a search result.
+
+A successful library refresh upgrades the metadata of existing downloads with matching IDs and sizes. It leaves audio untouched. A concurrent transfer must publish the current tags or discard an obsolete version. Offline restarts keep the last saved tags. If a metadata update fails the old copy still plays and a later refresh can retry. Older downloads without these tags still open. Refresh also clears the download badge for a missing or incomplete audio file. Removing an outdated result leaves the current online catalog available. Metadata never crosses catalog folders or offline storage roots.
+
+## Refresh while listening
+
+When a library refresh succeeds, Trackfold updates titles, performers, album tags and artwork references for all queued copies of each Sonora track. A matching ID and file size keep the current AVPlayer item, time, play or pause state, repeat mode, shuffle order and individual queue positions for duplicates. A removed or replaced track drops out of history and upcoming songs. Playback stops and the queue clears if the current version itself is gone. A network error leaves the existing queue intact. Signing out or losing access still stops playback.
+
+## Listening offline
+
+Select the arrow beside an S3 song or choose **Download Album** in Albums or a song’s contextual menu. Select the progress icon to cancel a transfer. The checkmark menu lets you **Remove Download** without changing S3. Use **Downloaded** to limit the queue to local FLACs. Partial downloads are discarded, so retry after interruptions. There is no background transfer after quitting.
+
+The app stores user-requested audio and metadata in its sandbox under Application Support, scoped to the app sandbox and the Sonora origin. File names never come from song titles. No credentials enter these files. The app works with a single Sonora tenant and account at a time. Downloaded music remains available after natural session expiry. If the app asks you to replace downloads during a new sign-in, cancel to keep your offline library. A completed new sign-in replaces those files because the listening API cannot establish that the account is the same. A successful catalog refresh drops copies whose version is no longer listed. Explicit sign-out and access denial clear the offline library. Sign out before giving another person access to your device.
+
+## Album covers offline
+
+A download saves one image per release, even when each song has its own cover ID or only a different song carries a picture. The first available picture in disc order appears in the library and player. Trackfold saves a thumbnail with a maximum edge of 512 pixels under the download root. Browsing an unsaved release uses memory only. Downloading several songs from one album shares the request. Cover failures leave the audio available and a later view can retry.
+
+Reopening offline or after local session expiry uses only saved images. When online, the player shows a saved thumbnail first while checking for a replacement. The first view after a catalog refresh updates the thumbnail, including for previous downloads and a replacement folder image with the same track ID. A transient failure uses the existing thumbnail. Removing the last download for a cover removes its file. Changing the cover ID retires the previous image. Sign-out or an explicit access rejection clears the store. Late replies cannot restore removed images or leak into another session.
+
+After a successful refresh, Trackfold checks saved releases in the background. Missing or unreadable thumbnails, including a new cover selected in the web player, are fetched once per artwork ID, even if the album stays closed. An existing image for the same ID needs no background network request. A visible row and a background repair share a pending request. Returning to the original in Sonora restores its thumbnail or removes the image when the original has none. A failed transfer can retry on the next refresh without downloading audio again.
+
+The repair pass belongs to the current catalog and account. A newer refresh cancels the previous pass. Removing the last local copy, going offline, losing access or signing out blocks late writes. Each store keeps its own thumbnails. Playback and browsing can continue while the server is sending a picture.
+
+The player retains up to 128 recent thumbnails and 32 MiB of encoded images for the current catalog. It evicts the least recently used images first. An evicted thumbnail saved during this refresh can be read from disk without a repeat request. Reopening the app or refreshing the catalog starts a new cache.
+
+## Building and tests
+
+Use Xcode 26 or newer. Open `MediaPlayer.xcodeproj`, choose the **MediaPlayer** scheme, then select **My Mac**, an iOS 26 simulator or your iPhone. The minimum OS for the app is 26.0. The test target uses iOS 26.5 or macOS 26.3. Install an iOS simulator runtime in Xcode Settings → Components to build the iOS asset catalog and run simulator tests. Select your Apple development team for device signing. The fork uses `me.mlnn.TrackfoldSonora`. Do not use the upstream signing profiles.
+
+Both platforms use the local listener package in `Packages/SonoraKit`. The app uses Trackfold’s existing TagLibSwift dependency on Mac. The `me.mlnn.music` callback is registered in `MediaPlayer/Info-iOS.plist` and `MediaPlayer/Info-macOS.plist`. Avoid installing two builds that register the same callback on one device. The Mac sandbox allows outgoing connections. No client secret, S3 key or Raspberry Pi command is needed.
+
+Run **SonoraTests** in MediaPlayerTests with the selected destination. The fixtures use a fake source and temporary files. Run the iOS launch test on a fresh install with no saved session. The package and configuration checks run from the project root.
+
+```sh
+swift test --package-path Packages/SonoraKit
+python3 -B -m unittest discover -s Tests
+python3 -B Tests/verify_sonora_bundle.py /path/to/Debug/Trackfold.app
+```
+
+For a device check, sign in without Music access, play a song, lock the screen and switch to an available AirPlay output. Download an album and relaunch offline. Check that the cover and track order persist. Sign out and confirm that the local library has been removed.

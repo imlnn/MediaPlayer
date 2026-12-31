@@ -107,38 +107,72 @@ struct PlaybackCommands: Commands {
     @ObservedObject var player: MusicPlayerViewModel
     let navigation: MainWindowNavigation
 
+    @ObservedObject var sonora: SonoraPlayer
+    let onOpenSonora: () -> Void
+
     var body: some Commands {
         CommandMenu("Playback") {
-            Button("Quick Search…") { openWindow(id: QuickSearchView.windowID) }
-                .keyboardShortcut("k", modifiers: .command)
+            Button(sonora.connected ? "Refresh Sonora" : "Sign in to Sonora") {
+                openWindow(id: MainWindowNavigation.windowID)
+                onOpenSonora()
+            }
+            .keyboardShortcut("s", modifiers: [.command, .shift])
             Button("Mini Player") { openWindow(id: MacMiniPlayer.windowID) }
                 .keyboardShortcut("m", modifiers: [.command, .shift])
-            Button("Show Current Song") { send(.revealSong) }
-                .keyboardShortcut("l", modifiers: .command)
-                .disabled(player.currentSong == nil)
-            Divider()
-            Button("Back") { send(.back) }
-                .keyboardShortcut("[", modifiers: .command)
-            Button("Forward") { send(.forward) }
-                .keyboardShortcut("]", modifiers: .command)
-            Divider()
-            Group {
-                Button(player.isPlaying ? "Pause" : "Play") { Task { await player.togglePlayback() } }
-                    .keyboardShortcut("p", modifiers: [.command, .shift])
-                Button("Previous Track") { Task { await player.skipToPreviousSong() } }
-                    .keyboardShortcut(.leftArrow, modifiers: [.command, .option])
-                Button("Next Track") { Task { await player.skipToNextSong() } }
-                    .keyboardShortcut(.rightArrow, modifiers: [.command, .option])
-                Button(player.playbackMode.shuffle ? "Turn Off Shuffle" : "Turn On Shuffle") {
-                    var mode = player.playbackMode
-                    mode.shuffle.toggle()
-                    player.setPlaybackMode(mode)
+            if sonora.isSelected {
+                Button("Quick Search…") { openWindow(id: QuickSearchView.windowID) }
+                    .keyboardShortcut("k", modifiers: .command)
+                Button("Show Library") { openWindow(id: MainWindowNavigation.windowID) }
+                Divider()
+                Group {
+                    Button(sonora.isPlaying || sonora.isPreparing ? "Pause" : "Play") { sonora.toggle() }
+                        .keyboardShortcut("p", modifiers: [.command, .shift])
+                    Button("Previous Track") { Task { await sonora.step(-1) } }
+                        .keyboardShortcut(.leftArrow, modifiers: [.command, .option])
+                    Button("Next Track") { Task { await sonora.step(1) } }
+                        .keyboardShortcut(.rightArrow, modifiers: [.command, .option])
+                    Button(sonora.mode.shuffle ? "Turn Off Shuffle" : "Turn On Shuffle") {
+                        var mode = sonora.mode
+                        mode.shuffle.toggle()
+                        sonora.setMode(mode)
+                    }
+                    .keyboardShortcut("s", modifiers: [.command, .option])
                 }
-                .keyboardShortcut("s", modifiers: [.command, .option])
-                SleepTimerMenu(player: player)
+                .disabled(sonora.current == nil)
+            } else {
+                musicCommands
             }
-            .disabled(player.currentSong == nil)
         }
+    }
+
+    @ViewBuilder private var musicCommands: some View {
+        Button("Quick Search…") { openWindow(id: QuickSearchView.windowID) }
+            .keyboardShortcut("k", modifiers: .command)
+        Button("Show Current Song") { send(.revealSong) }
+            .keyboardShortcut("l", modifiers: .command)
+            .disabled(player.currentSong == nil)
+        Divider()
+        Button("Back") { send(.back) }
+            .keyboardShortcut("[", modifiers: .command)
+        Button("Forward") { send(.forward) }
+            .keyboardShortcut("]", modifiers: .command)
+        Divider()
+        Group {
+            Button(player.isPlaying ? "Pause" : "Play") { Task { await player.togglePlayback() } }
+                .keyboardShortcut("p", modifiers: [.command, .shift])
+            Button("Previous Track") { Task { await player.skipToPreviousSong() } }
+                .keyboardShortcut(.leftArrow, modifiers: [.command, .option])
+            Button("Next Track") { Task { await player.skipToNextSong() } }
+                .keyboardShortcut(.rightArrow, modifiers: [.command, .option])
+            Button(player.playbackMode.shuffle ? "Turn Off Shuffle" : "Turn On Shuffle") {
+                var mode = player.playbackMode
+                mode.shuffle.toggle()
+                player.setPlaybackMode(mode)
+            }
+            .keyboardShortcut("s", modifiers: [.command, .option])
+            SleepTimerMenu(player: player)
+        }
+        .disabled(player.currentSong == nil)
     }
 
     private func send(_ action: MainWindowNavigation.Action) {

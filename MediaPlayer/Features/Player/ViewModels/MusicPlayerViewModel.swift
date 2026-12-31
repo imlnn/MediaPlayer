@@ -258,6 +258,15 @@ final class MusicPlayerViewModel: ObservableObject {
         queue?.updateTracks { songsByID[$0.id] ?? $0 }
     }
 
+#if os(macOS) || os(iOS)
+    func pauseForSonora() {
+        _ = beginPlaybackRequest()
+        guard isPlaying || player.state.playbackStatus == .playing else { return }
+        player.pause()
+        savePlaybackPosition()
+    }
+#endif
+
     func savePlaybackPosition() {
         syncPlayerState()
         persistPlaybackSnapshot(force: true)

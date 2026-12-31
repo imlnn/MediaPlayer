@@ -1,6 +1,10 @@
 # Trackfold
 
-Cross-platform SwiftUI music player for iOS and macOS. The current MVP reads tracks from the user's Music library and plays them through MusicKit.
+This fork of [Trackfold](https://github.com/panandafog/MediaPlayer) brings Sonora and your Music library together on iOS 26+ and macOS 26+. Choose **Sign in to Sonora** to connect through Clavis ID. You can listen to your S3 library without granting Music access.
+
+Search across both sources, play original FLACs and save tracks or whole albums for offline listening. On iPhone, tap the song title in the bottom player to seek or choose an audio output. See [Sonora setup and offline listening](Docs/Sonora.md) for the account rules, build steps and checks.
+
+This branch uses its own bundle identifier. Choose your own development team in Xcode before installing on a device. The upstream release scripts still target the original project.
 
 ## Playback controls
 
