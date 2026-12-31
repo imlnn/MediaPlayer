@@ -7,6 +7,9 @@ public actor SonoraClient {
   private let transport: any Transport
   private let store: any SessionStore
   private var loginID: UUID?
+  // AVFoundation wraps loader errors. Preserve an explicit server refusal until
+  // logout or a new login so that the app can distinguish it from local expiry.
+  private var rejection: SonoraError?
   private let allowsLogin: Bool
 
   public init() {
@@ -30,11 +33,15 @@ public actor SonoraClient {
     return value
   }
 
-  public func isSignedIn() throws -> Bool { try session() != nil }
+  public func isSignedIn() throws -> Bool {
+    if let rejection { throw rejection }
+    return try session() != nil
+  }
 
   /// Clear local credentials even if the server is unreachable.
   public func logout() async throws {
     loginID = nil
+    rejection = nil
     guard let old = try session() else { return }
     try store.save(nil)
     let request = Self.request("auth/logout", method: "POST", token: old.token)
@@ -98,6 +105,7 @@ public actor SonoraClient {
     try store.save(
       Session(
         token: token.access_token, expires: Date().addingTimeInterval(Double(token.expires_in))))
+    rejection = nil
   }
 
   static func validID(_ value: String) -> Bool {
@@ -151,7 +159,10 @@ public actor SonoraClient {
     let reply = try await transport.send(req, limit: limit)
     try Task.checkCancellation()
     guard try store.read()?.id == current.id else { throw CancellationError() }
-    if reply.http.statusCode == 401 { try store.save(nil) }
+    if reply.http.statusCode == 401 || reply.http.statusCode == 403 {
+      rejection = reply.http.statusCode == 401 ? .signInRequired : .forbidden
+      try store.save(nil)
+    }
     try Self.validate(reply, expected: expected)
     return reply
   }

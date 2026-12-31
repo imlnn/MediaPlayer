@@ -108,13 +108,11 @@ struct PlaybackCommands: Commands {
     let navigation: MainWindowNavigation
 
     @ObservedObject var sonora: SonoraPlayer
-    let onOpenSonora: () -> Void
 
     var body: some Commands {
         CommandMenu("Playback") {
             Button(sonora.connected ? "Refresh Sonora" : "Sign in to Sonora") {
-                openWindow(id: MainWindowNavigation.windowID)
-                onOpenSonora()
+                send(.sonora)
             }
             .keyboardShortcut("s", modifiers: [.command, .shift])
             Button("Mini Player") { openWindow(id: MacMiniPlayer.windowID) }

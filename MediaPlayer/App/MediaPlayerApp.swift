@@ -31,23 +31,6 @@ struct MediaPlayerApp: App {
         })
     }
 
-    private func openSonora() {
-        guard !sonora.isLoading else { return }
-        if sonora.connected {
-            Task { await sonora.refresh() }
-        } else if let window = NSApp.mainWindow ?? NSApp.keyWindow {
-            if !sonora.saved.isEmpty {
-                let alert = NSAlert()
-                alert.messageText = "Replace downloads on this Mac?"
-                alert.informativeText = "Signing in again removes offline copies from the previous session. Cancelling keeps them."
-                alert.addButton(withTitle: "Cancel")
-                alert.addButton(withTitle: "Sign In and Replace Downloads")
-                guard alert.runModal() == .alertSecondButtonReturn else { return }
-            }
-            Task { await sonora.refresh(signingInFrom: window) }
-        }
-    }
-
     @StateObject private var mainWindowNavigation = MainWindowNavigation()
     @StateObject private var artworkDockIcon = ArtworkDockIconController()
     @StateObject private var tagEditor = TagEditorModel()
@@ -71,7 +54,7 @@ struct MediaPlayerApp: App {
                     player: player,
                     library: library,
                     mainWindowNavigation: mainWindowNavigation,
-                    sonora: sonora, onOpenSonora: openSonora
+                    sonora: sonora
                 )
                 .onChange(of: player.playbackStatus) {
                     if sonora.isSelected && player.isPlaying { sonora.leave() }
@@ -89,7 +72,7 @@ struct MediaPlayerApp: App {
             TagEditorCommands(model: tagEditor)
             PlaybackCommands(
                 player: player, navigation: mainWindowNavigation,
-                sonora: sonora, onOpenSonora: openSonora
+                sonora: sonora
             )
         }
 

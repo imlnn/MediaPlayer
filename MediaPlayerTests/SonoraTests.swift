@@ -74,7 +74,13 @@ private final class FakeMusicSource: SonoraSource {
         }
     }
 
-    func hasSession() async throws -> Bool { active }
+    var streamRejection: SonoraFailure?
+    var simulatedStream = false
+
+    func hasSession() async throws -> Bool {
+        if let streamRejection { throw streamRejection }
+        return active
+    }
     var signIns = 0
     var cancelLogin = false
     var audioActivations = 0
@@ -98,6 +104,11 @@ private final class FakeMusicSource: SonoraSource {
     }
     func prepare(_ track: SonoraTrack) async throws -> AVPlayerItem {
         requests.append(track.id)
+        if simulatedStream {
+            let asset = AVMutableComposition()
+            asset.insertEmptyTimeRange(CMTimeRange(start: .zero, duration: CMTime(seconds: 20, preferredTimescale: 1)))
+            return AVPlayerItem(asset: asset)
+        }
         if blockFirst && track.id == "t-1" {
             await withCheckedContinuation { gate = $0 }
         }
@@ -1094,6 +1105,87 @@ struct SonoraTests {
         await model.disconnect()
         #expect(model.saved.isEmpty)
         #expect(try fixture(root: root).0.saved.isEmpty)
+    }
+
+    @Test func removingLastOfflineSongReleasesPlayerAndQueue() async throws {
+        let root = storage()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (model, source, engine) = try fixture(root: root)
+        await model.refresh()
+        let song = source.tracks[0]
+        await model.download([song])
+        source.active = false
+        await model.refresh()
+        model.isSelected = true
+        await model.play([song], at: 0)
+        #expect(engine.currentItem != nil)
+        model.removeDownload(song)
+        #expect(!model.hasLibrary)
+        #expect(!model.isSelected)
+        #expect(model.queue == nil)
+        #expect(engine.currentItem == nil)
+    }
+
+    @Test func streamDenialRemovesDownloadsButIgnoresOldItem() async throws {
+        for reason in [SonoraFailure.signInRequired, .forbidden] {
+            let root = storage()
+            defer { try? FileManager.default.removeItem(at: root) }
+            let (model, source, player) = try fixture(root: root)
+            await model.refresh()
+            await model.download([source.tracks[0]])
+            source.simulatedStream = true
+            source.denyAudio = true
+            await model.play(source.tracks, at: 1)
+            let previous = try #require(player.currentItem)
+            await model.play(source.tracks, at: 2)
+            let item = try #require(player.currentItem)
+            source.streamRejection = reason
+            NotificationCenter.default.post(name: .AVPlayerItemFailedToPlayToEndTime, object: previous)
+            await Task.yield()
+            #expect(model.connected)
+            NotificationCenter.default.post(name: .AVPlayerItemFailedToPlayToEndTime, object: item)
+            for _ in 0..<100 where model.connected { try await Task.sleep(for: .milliseconds(5)) }
+            #expect(!model.connected)
+            #expect(model.saved.isEmpty)
+            #expect(try fixture(root: root).0.saved.isEmpty)
+            #expect(player.currentItem == nil)
+        }
+    }
+
+    @Test func failedPurgeDoesNotRestoreAnotherAccountsDownloads() async throws {
+        let root = storage()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (model, source, _) = try fixture(root: root)
+        await model.refresh()
+        await model.download([source.tracks[0]])
+        let file = try #require(model.localFile(source.tracks[0]))
+        let album = file.deletingLastPathComponent()
+        let files = FileManager.default
+        try files.setAttributes([.posixPermissions: 0o500], ofItemAtPath: album.path)
+        defer { try? files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: album.path) }
+        await model.disconnect()
+        #expect(model.saved.isEmpty)
+        #expect(model.errorMessage != nil)
+        #expect(try fixture(root: root).0.saved.isEmpty)
+        try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: album.path)
+        let (next, _, _) = try fixture(root: root)
+        await next.refresh()
+        #expect(next.saved.isEmpty)
+        #expect(!files.fileExists(atPath: file.path))
+    }
+
+    @Test func failedWriteCanBeRetriedWithDeviceSpecificAdvice() async throws {
+        let root = storage()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (model, source, _) = try fixture(root: root)
+        await model.refresh()
+        try Data().write(to: root)
+        await model.download([source.tracks[0]])
+        #expect(model.errorMessage?.contains("device") == true)
+        #expect(model.saved.isEmpty)
+        try FileManager.default.removeItem(at: root)
+        await model.download([source.tracks[0]])
+        #expect(model.saved.count == 1)
     }
 
     @Test func truncatedFileIsNeverPublishedAndCanBeRetried() async throws {

@@ -13,6 +13,7 @@ final class MainWindowNavigation: ObservableObject {
     enum Action: Equatable {
         case open(LibraryNavigationDestination)
         case revealSong
+        case sonora
         case back
         case forward
     }

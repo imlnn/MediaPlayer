@@ -12,6 +12,11 @@ struct SonoraOfflineStore {
         SHA256.hash(data: Data(id.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 
+    // A denied session may lose access to a file before it can delete it. Keep
+    // the invalidation outside the protected folder until cleanup succeeds.
+    private var purgeKey: String { "Sonora.pendingRemoval." + digest(root.standardizedFileURL.path) }
+    var needsRemoval: Bool { UserDefaults.standard.bool(forKey: purgeKey) }
+
     private func directory(_ track: SonoraTrack) -> URL {
         root.appendingPathComponent(digest(track.id), isDirectory: true)
     }
@@ -44,13 +49,17 @@ struct SonoraOfflineStore {
 
     func file(_ track: SonoraTrack) -> URL? {
         let file = audio(directory(track))
-        guard track.size > 0,
+        guard !needsRemoval, track.size > 0,
               let info = try? file.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
               info.isRegularFile == true, info.fileSize == Int(exactly: track.size) else { return nil }
         return file
     }
 
     func restore() -> [String: SonoraTrack] {
+        if needsRemoval {
+            try? clear()
+            return [:]
+        }
         let entries = (try? files.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? []
         var tracks: [String: SonoraTrack] = [:]
         for folder in entries {
@@ -77,6 +86,7 @@ struct SonoraOfflineStore {
     func save(_ track: SonoraTrack, from source: any SonoraSource,
               latest: () throws -> SonoraTrack,
               onProgress: (Double) throws -> Void) async throws -> SonoraTrack {
+        if needsRemoval { try clear() }
         var base = root
         try files.createDirectory(at: base, withIntermediateDirectories: true)
         var values = URLResourceValues()
@@ -126,7 +136,13 @@ struct SonoraOfflineStore {
     }
 
     func clear() throws {
-        if files.fileExists(atPath: root.path) { try files.removeItem(at: root) }
+        UserDefaults.standard.set(true, forKey: purgeKey)
+        do {
+            try files.removeItem(at: root)
+        } catch CocoaError.fileNoSuchFile {
+            // No local files remain.
+        }
+        UserDefaults.standard.removeObject(forKey: purgeKey)
     }
 }
 #endif

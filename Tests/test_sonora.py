@@ -52,3 +52,12 @@ class SonoraIntegration(unittest.TestCase):
         with self.subTest("navigation and source filters are shared"):
             self.assertIn('struct SharedLibraryView:', (ROOT / 'MediaPlayer/Features/Sonora/SonoraLibraryView.swift').read_text())
             self.assertNotIn('private var libraryRoot: some View {\n#if os(macOS)', view)
+
+    def test_mac_shortcut_waits_for_the_library_window(self):
+        app = (ROOT / 'MediaPlayer/App/MediaPlayerApp.swift').read_text()
+        commands = (ROOT / 'MediaPlayer/Features/Player/Views/MacMiniPlayer.swift').read_text()
+        view = (ROOT / 'MediaPlayer/App/ContentView.swift').read_text()
+        self.assertNotIn('NSApp.mainWindow', app)
+        self.assertIn('send(.sonora)', commands)
+        self.assertIn('case .sonora:', view)
+        self.assertIn('viewDidMoveToWindow', view)

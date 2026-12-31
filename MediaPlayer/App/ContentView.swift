@@ -19,14 +19,11 @@ struct ContentView: View {
     @ObservedObject var library: MusicLibraryViewModel
 #if os(macOS)
     @ObservedObject var mainWindowNavigation: MainWindowNavigation
+    @State private var checkedSonoraSession = false
 #endif
 #if os(iOS) || os(macOS)
     @ObservedObject var sonora: SonoraPlayer
     @State private var confirmSignOut = false
-#endif
-#if os(macOS)
-    var onOpenSonora: () -> Void = {}
-#elseif os(iOS)
     @State private var windowReader = SonoraWindowReader.Anchor()
     @State private var confirmReplacement = false
     @State private var missingWindow = false
@@ -85,15 +82,6 @@ struct ContentView: View {
                 }
             }
             .background { SonoraWindowReader(anchor: windowReader) }
-            .alert("Can’t open Clavis ID", isPresented: $missingWindow) {
-                Button("OK", role: .cancel) {}
-            } message: { Text("Return to the library and try again.") }
-            .confirmationDialog("Replace downloads on this device?", isPresented: $confirmReplacement, titleVisibility: .visible) {
-                Button("Sign In and Replace Downloads", role: .destructive, action: signIn)
-                Button("Cancel", role: .cancel) {}
-            } message: {
-                Text("Signing in again removes offline copies from the previous session. Cancelling keeps them.")
-            }
 #elseif os(macOS)
             navigationContent
                 .safeAreaInset(edge: .bottom, spacing: 0) {
@@ -127,7 +115,22 @@ struct ContentView: View {
                 .background(.bar)
             }
         }
-        .task { await sonora.refresh() }
+        .task {
+            await sonora.refresh()
+#if os(macOS)
+            checkedSonoraSession = true
+            openRequestedMainWindowDestination()
+#endif
+        }
+        .alert("Can’t open Clavis ID", isPresented: $missingWindow) {
+            Button("OK", role: .cancel) {}
+        } message: { Text("Return to the library and try again.") }
+        .confirmationDialog("Replace downloads on this device?", isPresented: $confirmReplacement, titleVisibility: .visible) {
+            Button("Sign In and Replace Downloads", role: .destructive, action: signIn)
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Signing in again removes offline copies from the previous session. Cancelling keeps them.")
+        }
         .onChange(of: sonora.hasLibrary) {
             if sonora.hasLibrary {
                 navigationPath = []
@@ -197,8 +200,14 @@ struct ContentView: View {
             player.refreshMetadata(from: songs)
         }
 #if os(macOS)
+        .background {
+            SonoraWindowReader(anchor: windowReader, attached: openRequestedMainWindowDestination)
+        }
         .onChange(of: mainWindowNavigation.request) {
             openRequestedMainWindowDestination()
+        }
+        .onChange(of: sonora.isLoading) {
+            if !sonora.isLoading { openRequestedMainWindowDestination() }
         }
 #endif
         .alert(
@@ -318,7 +327,7 @@ struct ContentView: View {
 #endif
     }
 
-#if os(iOS)
+#if os(iOS) || os(macOS)
     private func signIn() {
         guard let window = windowReader.view?.window else {
             missingWindow = true
@@ -503,6 +512,9 @@ struct ContentView: View {
         switch request.action {
         case .open(let destination): open(destination)
         case .revealSong: revealSong()
+        case .sonora:
+            guard checkedSonoraSession, !sonora.isLoading, windowReader.view?.window != nil else { return }
+            onOpenSonora()
         case .back: goBack()
         case .forward: goForward()
         }
@@ -573,6 +585,34 @@ private struct SonoraWindowReader: UIViewRepresentable {
 
     func updateUIView(_ uiView: UIView, context: Context) {
         anchor.view = uiView
+    }
+}
+#elseif os(macOS)
+private struct SonoraWindowReader: NSViewRepresentable {
+    final class Anchor { weak var view: NSView? }
+    let anchor: Anchor
+    let attached: () -> Void
+
+    final class Reader: NSView {
+        var attached: (() -> Void)?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            guard window != nil else { return }
+            Task { @MainActor [weak self] in self?.attached?() }
+        }
+    }
+
+    func makeNSView(context: Context) -> Reader {
+        let view = Reader()
+        anchor.view = view
+        view.attached = attached
+        return view
+    }
+
+    func updateNSView(_ nsView: Reader, context: Context) {
+        anchor.view = nsView
+        nsView.attached = attached
     }
 }
 #endif

@@ -148,7 +148,7 @@ final class SonoraPlayer: ObservableObject {
                 } catch {
                     guard jobs[track.id]?.id == id else { return }
                     if error is CocoaError {
-                        errorMessage = "Couldn’t save this FLAC. Check free space on your Mac."
+                        errorMessage = "Couldn’t save this FLAC. Check free space on this device."
                     } else { report(error) }
                 }
             }
@@ -178,7 +178,18 @@ final class SonoraPlayer: ObservableObject {
         do {
             try store?.remove(track)
             saved[track.id] = nil
-            if onlineTracks.isEmpty { loadSavedTracks() } else { reconcileArtwork() }
+            if onlineTracks.isEmpty {
+                loadSavedTracks()
+                if let queue {
+                    self.queue = queue.reconciled { self.saved[$0.id] }
+                    if self.queue == nil {
+                        stop()
+                        isSelected = false
+                    }
+                }
+            } else {
+                reconcileArtwork()
+            }
         } catch { errorMessage = "Couldn’t remove the downloaded file." }
     }
 
@@ -273,7 +284,7 @@ final class SonoraPlayer: ObservableObject {
                 guard session == sessionID else { return }
                 // The listening API exposes no stable account identifier. Only a
                 // completed new sign-in can replace the prior offline library.
-                if !saved.isEmpty {
+                if !saved.isEmpty || store?.needsRemoval == true {
                     clearSession()
                     session = sessionID
                     isLoading = true
@@ -542,7 +553,13 @@ final class SonoraPlayer: ObservableObject {
                         self.stop()
                         self.errorMessage = "Couldn’t play the saved FLAC. Remove the download and try again."
                     } else {
-                        do { try await self.checkLocalSession() } catch { return }
+                        do {
+                            try await self.checkLocalSession()
+                        } catch {
+                            guard self.player.currentItem === item else { return }
+                            self.report(error)
+                            return
+                        }
                         guard self.player.currentItem === item else { return }
                         self.stop()
                         self.report(SonoraFailure.serviceUnavailable)

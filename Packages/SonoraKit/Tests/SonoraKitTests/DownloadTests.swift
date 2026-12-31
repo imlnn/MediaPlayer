@@ -11,9 +11,14 @@ private struct TestSession: SessionStore {
 private actor Ranges: Transport {
   let data: Data
   let change: Bool
+  let rejection: Int?
   private(set) var offset = 0
 
-  init(_ data: Data, change: Bool) { self.data = data; self.change = change }
+  init(_ data: Data, change: Bool, rejection: Int? = nil) {
+    self.data = data
+    self.change = change
+    self.rejection = rejection
+  }
 
   func send(_ request: URLRequest, limit: Int) throws -> Reply {
     let url = try XCTUnwrap(request.url)
@@ -30,6 +35,7 @@ private actor Ranges: Transport {
     XCTAssertTrue((1...1048576).contains(limit))
     let end = offset + limit
     XCTAssertEqual(request.value(forHTTPHeaderField: "Range"), "bytes=\(offset)-\(end-1)")
+    if let rejection { return reply(rejection, Data()) }
     if change && offset > 0 { headers["ETag"] = "\"v2\"" }
     headers["Content-Length"] = String(limit)
     headers["Content-Range"] = "bytes \(offset)-\(end-1)/\(data.count)"
@@ -38,7 +44,39 @@ private actor Ranges: Transport {
   }
 }
 
+private final class MutableTestStore: SessionStore, @unchecked Sendable {
+  private let lock = NSLock()
+  private var value: Session? = Session(token: "fixture", expires: .distantFuture)
+  func read() -> Session? { lock.withLock { value } }
+  func save(_ value: Session?) { lock.withLock { self.value = value } }
+}
+
 final class DownloadTests: XCTestCase {
+  func testDeniedRangeIsDistinguishableFromLocalExpiry() async throws {
+    let json = """
+    {"id":"a","title":"A","album":"B","artist":"C","number":1,"size":4,"hz":44100,"bits":16,"seconds":20,"cover":"","folder":"a"}
+    """
+    let track = try JSONDecoder().decode(Track.self, from: Data(json.utf8))
+    for (status, reason) in [(401, SonoraError.signInRequired), (403, .forbidden)] {
+      let store = MutableTestStore()
+      let server = Ranges(Data("fLaC".utf8), change: false, rejection: status)
+      let client = SonoraClient(transport: server, store: store)
+      let info = try await client.streamInfo(for: track)
+      do {
+        _ = try await client.read(0..<4, from: info)
+        XCTFail("range should fail")
+      } catch let error as SonoraError { XCTAssertEqual(error, reason) }
+      XCTAssertNil(store.read())
+      do {
+        _ = try await client.isSignedIn()
+        XCTFail("must propagate the explicit refusal to the player")
+      } catch let error as SonoraError { XCTAssertEqual(error, reason) }
+      try await client.logout()
+      let active = try await client.isSignedIn()
+      XCTAssertFalse(active)
+    }
+  }
+
   @MainActor func testOriginalAndChangedVersion() async throws {
     let bytes: Data
     let track: Track
