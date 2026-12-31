@@ -3,9 +3,14 @@ import AuthenticationServices
 extension SonoraClient {
   /// Presents Clavis ID in the system authentication session. Keep the window
   /// and this client alive until the call completes.
-  @MainActor public func signIn(presenting anchor: ASPresentationAnchor) async throws {
+  /// Prepare the offline library after Clavis accepts the sign-in and before
+  /// storing the replacement session. Throw to keep the current credentials.
+  @MainActor public func signIn(
+    presenting anchor: ASPresentationAnchor,
+    beforeCommit: @MainActor @Sendable () async throws -> Void = {}
+  ) async throws {
     let browser = Browser(anchor: anchor)
-    try await login { url in try await browser.open(url) }
+    try await login(beforeCommit: beforeCommit) { url in try await browser.open(url) }
   }
 }
 

@@ -15,7 +15,22 @@ struct SonoraOfflineStore {
     // A denied session may lose access to a file before it can delete it. Keep
     // the invalidation outside the protected folder until cleanup succeeds.
     private var purgeKey: String { "Sonora.pendingRemoval." + digest(root.standardizedFileURL.path) }
-    var needsRemoval: Bool { UserDefaults.standard.bool(forKey: purgeKey) }
+    // A restart may occur just after Keychain accepts a replacement. Keep the
+    // invalidation with the files so it survives a changed app container path.
+    private var replacement: URL { root.appendingPathComponent(".replacing-account") }
+    var needsRemoval: Bool {
+        UserDefaults.standard.bool(forKey: purgeKey) || files.fileExists(atPath: replacement.path)
+    }
+
+    func beginReplacement() throws {
+        if needsRemoval { try clear() }
+        try files.createDirectory(at: root, withIntermediateDirectories: true)
+        try Data().write(to: replacement, options: .atomic)
+    }
+
+    func cancelReplacement() throws {
+        try files.removeItem(at: replacement)
+    }
 
     private func directory(_ track: SonoraTrack) -> URL {
         root.appendingPathComponent(digest(track.id), isDirectory: true)
@@ -36,7 +51,9 @@ struct SonoraOfflineStore {
     }
 
     func pruneArtwork(keeping ids: Set<String>) {
-        guard let entries = try? files.contentsOfDirectory(at: artworkFolder, includingPropertiesForKeys: nil)
+        // The previous account may still be restored if the credential write fails.
+        guard !needsRemoval,
+              let entries = try? files.contentsOfDirectory(at: artworkFolder, includingPropertiesForKeys: nil)
         else { return }
         let names = Set(ids.map { artworkFile($0).lastPathComponent })
         for entry in entries where entry.pathExtension == "thumb" && !names.contains(entry.lastPathComponent) {
@@ -137,12 +154,30 @@ struct SonoraOfflineStore {
 
     func clear() throws {
         UserDefaults.standard.set(true, forKey: purgeKey)
-        do {
-            try files.removeItem(at: root)
-        } catch CocoaError.fileNoSuchFile {
-            // No local files remain.
-        }
+        try removeContents()
         UserDefaults.standard.removeObject(forKey: purgeKey)
+    }
+
+    private func removeContents() throws {
+        let entries: [URL]
+        do {
+            entries = try files.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
+        } catch CocoaError.fileReadNoSuchFile {
+            return
+        } catch CocoaError.fileNoSuchFile {
+            return
+        }
+        // Keep the marker until every track and thumbnail is gone. Recursive
+        // removal of the root could otherwise delete the marker first.
+        if !entries.isEmpty {
+            if !files.fileExists(atPath: replacement.path) {
+                try Data().write(to: replacement, options: .atomic)
+            }
+            for entry in entries where entry.lastPathComponent != replacement.lastPathComponent {
+                try files.removeItem(at: entry)
+            }
+        }
+        try files.removeItem(at: root)
     }
 }
 #endif

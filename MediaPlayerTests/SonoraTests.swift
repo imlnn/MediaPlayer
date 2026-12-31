@@ -148,12 +148,17 @@ private final class FakeMusicSource: SonoraSource {
     }
     var signIns = 0
     var cancelLogin = false
+    var loginFailure: SonoraFailure?
+    var onCredentialWrite: (() throws -> Void)?
     var audioActivations = 0
     var denyAudio = false
 
-    func signIn(window: ASPresentationAnchor) async throws {
+    func signIn(window: ASPresentationAnchor, beforeCommit: @MainActor @Sendable () async throws -> Void) async throws {
         signIns += 1
         if cancelLogin { throw CancellationError() }
+        if let loginFailure { throw loginFailure }
+        try await beforeCommit()
+        try onCredentialWrite?()
         active = true
     }
 
@@ -437,6 +442,156 @@ struct SonoraTests {
         #expect(source.audioActivations == 3)
     }
 
+    private func signInAnchor() throws -> ASPresentationAnchor {
+#if os(iOS)
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        return UIWindow(windowScene: scene)
+#else
+        _ = NSApplication.shared
+        return NSWindow(contentRect: .zero, styleMask: .borderless, backing: .buffered, defer: true)
+#endif
+    }
+
+    @Test func replacementSignInFencesOldDownloadsBeforeCredentialWrite() async throws {
+        let root = storage()
+        let otherRoot = storage()
+        defer {
+            try? FileManager.default.removeItem(at: root)
+            try? FileManager.default.removeItem(at: otherRoot)
+        }
+        let (model, source, _) = try fixture(root: root)
+        let (other, second, _) = try fixture(root: otherRoot)
+        await model.refresh()
+        await other.refresh()
+        let song = source.tracks[0]
+        await model.download([song])
+        await other.download([second.tracks[0]])
+        source.active = false
+        await model.refresh()
+        var observed = false
+        source.onCredentialWrite = { [weak model] in
+            observed = true
+            #expect(model?.saved.isEmpty == true)
+            #expect(model?.catalog.isEmpty == true)
+            #expect(model?.localFile(song) == nil)
+            // Model a cold launch with the new credentials before the sign-in task returns.
+            let (reopened, _, _) = try fixture(root: root)
+            #expect(reopened.saved.isEmpty)
+            #expect(reopened.localFile(song) == nil)
+            #expect(reopened.catalog.isEmpty)
+            #expect(try fixture(root: otherRoot).0.saved.count == 1)
+        }
+        await model.refresh(signingInFrom: try signInAnchor())
+        #expect(observed)
+        #expect(model.connected)
+        #expect(model.saved.isEmpty)
+        #expect(!model.isLoading)
+    }
+
+    @Test func rejectedSignInOrFailedKeychainWriteRetainsOfflineLibrary() async throws {
+        for failure in [SonoraFailure.forbidden, .signInRequired, .keychain(-1)] {
+            let root = storage()
+            defer { try? FileManager.default.removeItem(at: root) }
+            let (model, server, _) = try fixture(root: root)
+            await model.refresh()
+            let track = server.tracks[0]
+            await model.download([track])
+            let original = try #require(model.localFile(track))
+            server.active = false
+            await model.refresh()
+            var attempted = false
+            if failure != .keychain(-1) { server.loginFailure = failure }
+            server.onCredentialWrite = {
+                attempted = true
+                #expect(SonoraOfflineStore(root: root).file(track) == nil)
+                throw failure
+            }
+            await model.refresh(signingInFrom: try signInAnchor())
+            #expect(attempted == (failure == .keychain(-1)))
+            #expect(!model.connected)
+            #expect(!model.isLoading)
+            #expect(model.errorMessage != nil)
+            #expect(model.localFile(track) == original)
+            let (reopened, _, _) = try fixture(root: root)
+            #expect(reopened.localFile(track) == original)
+            #expect(await reopened.cover(track) != nil)
+        }
+    }
+
+    @Test func replacementSignInMustRefuseAnUnwritableBoundaryAndAllowRetry() async throws {
+        let root = storage()
+        let files = FileManager.default
+        defer {
+            try? files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: root.path)
+            try? files.removeItem(at: root)
+        }
+        let (model, server, _) = try fixture(root: root)
+        await model.refresh()
+        let song = server.tracks[0]
+        await model.download([song])
+        server.active = false
+        await model.refresh()
+        var writes = 0
+        server.onCredentialWrite = { writes += 1 }
+        try files.setAttributes([.posixPermissions: 0o500], ofItemAtPath: root.path)
+        await model.refresh(signingInFrom: try signInAnchor())
+        #expect(writes == 0)
+        #expect(model.localFile(song) != nil)
+        #expect(!model.connected)
+        #expect(model.errorMessage != nil)
+        try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: root.path)
+        await model.refresh(signingInFrom: try signInAnchor())
+        #expect(writes == 1)
+        #expect(model.connected)
+        #expect(model.saved.isEmpty)
+    }
+
+    @Test func interruptedRemovalFollowsDownloadsWhenTheContainerMoves() async throws {
+        let root = storage()
+        let moved = storage()
+        let files = FileManager.default
+        defer {
+            try? files.removeItem(at: root)
+            try? files.removeItem(at: moved)
+        }
+        let (model, source, _) = try fixture(root: root)
+        await model.refresh()
+        await model.download(source.tracks)
+        let track = source.tracks[0]
+        let relative = try #require(model.localFile(track)).deletingLastPathComponent().lastPathComponent
+        let album = root.appendingPathComponent(relative)
+        try files.setAttributes([.posixPermissions: 0o500], ofItemAtPath: album.path)
+        defer {
+            try? files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: album.path)
+            try? files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: moved.appendingPathComponent(relative).path)
+        }
+        await model.disconnect()
+        #expect(model.errorMessage != nil)
+        try files.moveItem(at: root, to: moved)
+        try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: moved.appendingPathComponent(relative).path)
+        let (reopened, _, _) = try fixture(root: moved)
+        #expect(reopened.saved.isEmpty)
+        #expect(reopened.localFile(track) == nil)
+        #expect(!files.fileExists(atPath: moved.path))
+        try SonoraOfflineStore(root: root).clear()
+    }
+
+    @Test func replacementSignInRemovesUnlistedFilesBeforeTheNextCatalog() async throws {
+        let root = storage()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (model, source, _) = try fixture(root: root)
+        let unlisted = root.appendingPathComponent("unlisted", isDirectory: true)
+        try FileManager.default.createDirectory(at: unlisted, withIntermediateDirectories: true)
+        let file = unlisted.appendingPathComponent("audio.flac")
+        try Data("fLaC".utf8).write(to: file)
+        #expect(model.saved.isEmpty)
+        await model.refresh(signingInFrom: try signInAnchor())
+        #expect(source.signIns == 1)
+        #expect(source.requests == ["library"])
+        #expect(model.connected)
+        #expect(!FileManager.default.fileExists(atPath: file.path))
+    }
+
     @Test func cancelledLoginPreservesDownloadsAndNewLoginSeparatesAccounts() async throws {
         let root = storage()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -448,13 +603,7 @@ struct SonoraTests {
         server.active = false
         await model.refresh()
         #expect(!model.connected)
-#if os(iOS)
-        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
-        let anchor = UIWindow(windowScene: scene)
-#else
-        _ = NSApplication.shared
-        let anchor = NSWindow(contentRect: .zero, styleMask: .borderless, backing: .buffered, defer: true)
-#endif
+        let anchor = try signInAnchor()
         server.cancelLogin = true
         await model.refresh(signingInFrom: anchor)
         #expect(model.localFile(song) == local)

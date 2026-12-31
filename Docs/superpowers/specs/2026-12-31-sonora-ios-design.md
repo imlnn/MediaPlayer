@@ -33,3 +33,11 @@ The same SonoraPlayer must own the transport in Trackfold, Control Center and th
 Connect play, pause, toggle, previous, next and position changes to the existing player and queue. Repeated play and pause commands must be idempotent. Reject nonfinite positions, preserve the normal seek bounds and honor the queue repeat setting. Commands from an old item or session must not affect a later item. Browsing, denied audio activation and downloads alone must not claim controls. Clear metadata and unregister only Sonora’s handlers on switching to Music, stopping, losing access or signing out. A late picture or queued command cannot reacquire controls.
 
 Exercise a fake system sink and an isolated player on the shared model. Inspect both compiled platforms for the media adapter. Keep physical headset, lock screen and route checks as device tests.
+
+## Replacing the offline account
+
+The Clavis browser may be cancelled. Previous downloads must remain usable until the server accepts the new sign-in. After that acceptance, the app must invalidate the old library on disk before the SDK stores the new session. The old queue, artwork and in-flight work must no longer appear. Restarting between Keychain persistence and cleanup must never expose the old files even when both catalogs have identical track IDs and sizes.
+
+The SDK must allow the app to prepare the change after validating the response, check cancellation and sign-out again and then persist. The app owns the offline store. A failed local credential write rolls the change back if the initiating account still owns it. If the operation is interrupted with an uncertain result, the next launch must withhold the previous downloads and retry cleanup. A failed invalidation must prevent persistence. A successful account switch must clear orphaned files even if the current in-memory list is empty. The marker contains no user data or credentials and belongs to one download root.
+
+Cover the commit boundary, browser cancellation, denied sign-in, a failed local write, inaccessible storage, a simultaneous sign-out and a different offline root with executable tests.

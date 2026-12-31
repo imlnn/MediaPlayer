@@ -72,7 +72,10 @@ public actor SonoraClient {
     return base64URL(Data((0..<32).map { _ in UInt8.random(in: 0...255, using: &rng) }))
   }
 
-  package func login(_ open: @Sendable (URL) async throws -> URL) async throws {
+  package func login(
+    beforeCommit: @MainActor @Sendable () async throws -> Void,
+    _ open: @Sendable (URL) async throws -> URL
+  ) async throws {
     guard allowsLogin else { throw SonoraError.forbidden }
     guard loginID == nil else { throw SonoraError.authenticationInProgress }
     let id = UUID()
@@ -108,6 +111,9 @@ public actor SonoraClient {
     let token = try JSONDecoder().decode(Token.self, from: reply.data)
     guard token.token_type == "Bearer", Self.validID(token.access_token), token.expires_in > 0
     else { throw SonoraError.invalidResponse }
+    try await beforeCommit()
+    try Task.checkCancellation()
+    guard loginID == id else { throw CancellationError() }
     try store.save(
       Session(
         token: token.access_token, expires: Date().addingTimeInterval(Double(token.expires_in))))

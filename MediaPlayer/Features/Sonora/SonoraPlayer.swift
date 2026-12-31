@@ -14,7 +14,7 @@ protocol SonoraSource {
     func hasSession() async throws -> Bool
     func activatePlayback() throws
     func transfer(_ track: SonoraTrack, write: @MainActor (Data) throws -> Void) async throws
-    func signIn(window: ASPresentationAnchor) async throws
+    func signIn(window: ASPresentationAnchor, beforeCommit: @MainActor @Sendable () async throws -> Void) async throws
     func library() async throws -> [SonoraTrack]
     func artwork(_ track: SonoraTrack) async throws -> Data?
     func prepare(_ track: SonoraTrack) async throws -> AVPlayerItem
@@ -44,7 +44,9 @@ private final class LiveSonoraSource: SonoraSource {
     }
 
     func hasSession() async throws -> Bool { try await client.isSignedIn() }
-    func signIn(window: ASPresentationAnchor) async throws { try await client.signIn(presenting: window) }
+    func signIn(window: ASPresentationAnchor, beforeCommit: @MainActor @Sendable () async throws -> Void) async throws {
+        try await client.signIn(presenting: window, beforeCommit: beforeCommit)
+    }
     func library() async throws -> [SonoraTrack] { try await client.library() }
     func artwork(_ track: SonoraTrack) async throws -> Data? { try await client.cover(for: track) }
     func prepare(_ track: SonoraTrack) async throws -> AVPlayerItem { try await client.playerItem(for: track) }
@@ -277,28 +279,67 @@ final class SonoraPlayer: ObservableObject {
         }
     }
 
+    private func replaceAccount(from window: ASPresentationAnchor) async -> Bool {
+        let previous = sessionID
+        let attempt = UUID()
+        isLoading = true
+        errorMessage = nil
+        defer {
+            if sessionID == previous || sessionID == attempt { isLoading = false }
+        }
+        do {
+            try await source.signIn(window: window) {
+                try Task.checkCancellation()
+                guard self.sessionID == previous else { throw CancellationError() }
+                try self.store?.beginReplacement()
+                self.saved = [:]
+                self.clearSession(purge: false)
+                self.sessionID = attempt
+                self.isLoading = true
+            }
+        } catch {
+            guard sessionID == previous || sessionID == attempt else { return false }
+            if sessionID == attempt {
+                do {
+                    try store?.cancelReplacement()
+                    saved = store?.restore() ?? [:]
+                    loadSavedTracks()
+                } catch {
+                    errorMessage = "Couldn’t restore the previous downloads on this device."
+                    return false
+                }
+            }
+            // A refused *new* login does not revoke the previous offline account.
+            switch error {
+            case is CancellationError: break
+            case is CocoaError:
+                errorMessage = "Couldn’t prepare offline storage. Check this device and try again."
+            case SonoraFailure.forbidden, SonoraFailure.signInRequired:
+                errorMessage = "Clavis ID didn’t approve this sign-in."
+            default: report(error)
+            }
+            return false
+        }
+        guard sessionID == attempt else { return false }
+        clearSession()
+        if errorMessage != nil {
+            let failed = sessionID
+            isLoading = true
+            try? await source.logout()
+            if sessionID == failed { isLoading = false }
+            return false
+        }
+        return true
+    }
+
     func refresh(signingInFrom window: ASPresentationAnchor? = nil) async {
         guard !isLoading else { return }
-        var session = sessionID
+        if let window, !(await replaceAccount(from: window)) { return }
+        let session = sessionID
         isLoading = true
         errorMessage = nil
         defer { if session == sessionID { isLoading = false } }
         do {
-            if let window {
-                try await source.signIn(window: window)
-                guard session == sessionID else { return }
-                // The listening API exposes no stable account identifier. Only a
-                // completed new sign-in can replace the prior offline library.
-                if !saved.isEmpty || store?.needsRemoval == true {
-                    clearSession()
-                    session = sessionID
-                    isLoading = true
-                    if errorMessage != nil {
-                        try? await source.logout()
-                        return
-                    }
-                }
-            }
             let active = try await source.hasSession()
             guard session == sessionID else { return }
             guard active else {

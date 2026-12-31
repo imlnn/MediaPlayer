@@ -36,6 +36,10 @@ Select the arrow beside an S3 song or choose **Download Album** in Albums or a s
 
 The app stores user-requested audio and metadata in its sandbox under Application Support, scoped to the app sandbox and the Sonora origin. File names never come from song titles. No credentials enter these files. The app works with a single Sonora tenant and account at a time. Downloaded music remains available after natural session expiry, including when a session expires between two blocks of an album download. The current partial file is discarded and the remaining transfers stop. If the app asks you to replace downloads during a new sign-in, cancel to keep your offline library. A completed new sign-in replaces those files because the listening API cannot establish that the account is the same. A successful catalog refresh drops copies whose version is no longer listed. Explicit sign-out and access denial clear the offline library. If the OS cannot delete a file immediately, the player blocks restoration for that storage location and retries removal on reopening. Sign out before giving another person access to your device.
 
+## Signing in again
+
+If Clavis cancels or refuses a new sign-in, your earlier downloads stay available. After a successful exchange, Trackfold hides the old files before it saves the new session. If the Keychain write fails, Trackfold attempts to restore those files and their covers. If the app quits during that transition, the next launch keeps the old library hidden and retries removal. A sign-out or a server denial of the current account still removes downloads.
+
 ## Album covers offline
 
 A download saves one image per release, even when each song has its own cover ID or only a different song carries a picture. The first available picture in disc order appears in the library and player. Trackfold saves a thumbnail with a maximum edge of 512 pixels under the download root. Browsing an unsaved release uses memory only. Downloading several songs from one album shares the request. Cover failures leave the audio available and a later view can retry.
