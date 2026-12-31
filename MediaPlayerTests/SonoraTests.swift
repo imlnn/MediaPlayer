@@ -216,6 +216,12 @@ private final class FakeMusicSource: SonoraSource {
 
 @MainActor
 struct SonoraTests {
+    static func isolatedDemo() throws -> SonoraPlayer {
+        let engine = AVPlayer()
+        engine.isMuted = true
+        return try SonoraPlayer(source: FakeMusicSource(), player: engine)
+    }
+
     private func fixture(root: URL? = nil) throws -> (SonoraPlayer, FakeMusicSource, AVPlayer) {
         let source = try FakeMusicSource()
         let engine = AVPlayer()
@@ -223,6 +229,32 @@ struct SonoraTests {
         let model = SonoraPlayer(source: source, player: engine, root: root)
         model.isSelected = true
         return (model, source, engine)
+    }
+
+    @Test func localQueueKeepsDuplicatesAndIgnoresActionsAfterExit() async throws {
+        let (library, _, engine) = try fixture()
+        await library.refresh()
+        #expect(library.pi == nil)
+        await library.tryDemo()
+        #expect(!library.isDemo)
+        let song = try #require(library.catalog.first)
+        library.isSelected = true
+        await library.play([song, song], at: 0)
+        library.enqueue(song, at: .next)
+        library.enqueue(song, at: .last)
+        let queue = try #require(library.queue)
+        #expect(queue.entries.map(\.id) == [0, 2, 1, 3])
+        #expect(queue.current.id == 0)
+        library.setMode(PlaybackMode(repeatMode: .one))
+        let item = try #require(engine.currentItem)
+        await library.finished(item)
+        #expect(library.queue?.current.id == 0)
+        #expect(library.pi?.state == nil)
+        await library.disconnect()
+        library.enqueue(song, at: .next)
+        #expect(library.queue == nil)
+        #expect(engine.currentItem == nil)
+        #expect(library.playbackTime.value == 0)
     }
 
     // Same track IDs as the pre-album cache. Only disc two supplies the release tags and cover.

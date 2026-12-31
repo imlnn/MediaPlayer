@@ -24,6 +24,7 @@ struct ContentView: View {
 #if os(iOS) || os(macOS)
     @ObservedObject var sonora: SonoraPlayer
     @State private var confirmSignOut = false
+    @State private var showPi = false
     @State private var windowReader = SonoraWindowReader.Anchor()
     @State private var confirmReplacement = false
     @State private var missingWindow = false
@@ -122,6 +123,12 @@ struct ContentView: View {
             openRequestedMainWindowDestination()
 #endif
         }
+        .onChange(of: sonora.pi == nil) { if sonora.pi == nil { showPi = false } }
+        .sheet(isPresented: $showPi) {
+            if let remote = sonora.pi {
+                PiRemoteView(remote: remote, catalog: sonora.catalog, proposed: [])
+            }
+        }
         .alert("Can’t open Clavis ID", isPresented: $missingWindow) {
             Button("OK", role: .cancel) {}
         } message: { Text("Return to the library and try again.") }
@@ -134,7 +141,8 @@ struct ContentView: View {
         .onChange(of: sonora.hasLibrary) {
             if sonora.hasLibrary {
                 navigationPath = []
-                library.section = .songs
+                library.section = sonora.isDemo ? .albums : .songs
+                if sonora.isDemo { library.searchText = "" }
             }
         }
         .confirmationDialog("Sign out of Sonora?", isPresented: $confirmSignOut) {
@@ -227,9 +235,19 @@ struct ContentView: View {
         }
     }
 
+    private var needsSource: Bool {
+#if os(iOS) || os(macOS)
+        !sonora.hasLibrary && library.authorizationStatus != .authorized
+#else
+        false
+#endif
+    }
+
     @ViewBuilder private var libraryRoot: some View {
 #if os(iOS) || os(macOS)
-        if sonora.hasLibrary && [.songs, .artists, .albums].contains(library.section) {
+        if needsSource {
+            SonoraWelcome(library: library, sonora: sonora, signIn: onOpenSonora)
+        } else if sonora.hasLibrary && [.songs, .artists, .albums].contains(library.section) {
             SharedLibraryView(library: library, player: player, sonora: sonora)
         } else {
             MusicLibraryView(library: library, player: player)
@@ -239,7 +257,20 @@ struct ContentView: View {
 #endif
     }
 
-    private var navigationContent: some View {
+    @ViewBuilder private var navigationContent: some View {
+#if os(iOS)
+        if needsSource {
+            libraryStack
+        } else {
+            libraryStack.searchable(text: $library.searchText,
+                placement: .navigationBarDrawer(displayMode: .automatic), prompt: "Search library")
+        }
+#else
+        libraryStack
+#endif
+    }
+
+    private var libraryStack: some View {
         NavigationStack(path: Binding(
             get: { navigationPath },
             set: { newPath in
@@ -249,7 +280,7 @@ struct ContentView: View {
             }
         )) {
             libraryRoot
-            .navigationTitle(library.section.title)
+            .navigationTitle(needsSource ? "" : library.section.title)
             .toolbar {
                 if navigationPath.isEmpty && (history.canGoBack || history.canGoForward) {
                     ToolbarItemGroup(placement: .navigation) {
@@ -318,13 +349,6 @@ struct ContentView: View {
         }
         .environmentObject(library)
         .environment(\.playerAccessoryHeight, bottomAccessoryHeight)
-#if os(iOS)
-        .searchable(
-            text: $library.searchText,
-            placement: .navigationBarDrawer(displayMode: .automatic),
-            prompt: "Search library"
-        )
-#endif
     }
 
 #if os(iOS) || os(macOS)
@@ -349,11 +373,20 @@ struct ContentView: View {
 
 #if os(iOS) || os(macOS)
     @ViewBuilder private var sonoraAccount: some View {
-        if sonora.isLoading {
+        if needsSource {
+            EmptyView()
+        } else if sonora.isLoading {
             ProgressView().controlSize(.small).accessibilityLabel("Loading Sonora")
         } else if sonora.hasLibrary {
             Menu {
-                Button(sonora.connected ? "Refresh Sonora" : "Sign in to Sonora", action: onOpenSonora)
+                if sonora.pi != nil {
+                    Button(sonora.isDemo ? "Demo Pi" : "Raspberry Pi", systemImage: "hifispeaker") {
+                        showPi = true
+                    }
+                }
+                if !sonora.isDemo {
+                    Button(sonora.connected ? "Refresh Sonora" : "Sign in to Sonora", action: onOpenSonora)
+                }
                 if library.authorizationStatus == .notDetermined {
                     Button("Connect Music Library") { Task { await library.requestAuthorization() } }
                 } else if library.authorizationStatus == .denied {
@@ -361,14 +394,19 @@ struct ContentView: View {
                 }
                 Divider()
                 Text(sonora.storageSummary)
-                Button("Sign Out…", role: .destructive) { confirmSignOut = true }
+                if sonora.isDemo {
+                    Button("Leave Demo") { Task { await sonora.disconnect() } }
+                } else {
+                    Button("Sign Out…", role: .destructive) { confirmSignOut = true }
+                }
             } label: {
-                Label(sonora.connected ? "Sonora" : "Offline", systemImage: "person.crop.circle")
+                Label(sonora.isDemo ? "Offline demo" : sonora.connected ? "Sonora" : "Offline", systemImage: "person.crop.circle")
             }
         } else {
             Button("Sign in to Sonora", systemImage: "waveform.circle", action: onOpenSonora)
                 .labelStyle(.titleAndIcon)
                 .help("Sign in with Clavis ID")
+            Button("Try Offline Demo", systemImage: "play.rectangle") { Task { await sonora.tryDemo() } }
         }
     }
 

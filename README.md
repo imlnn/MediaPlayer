@@ -2,6 +2,8 @@
 
 This fork of [Trackfold](https://github.com/panandafog/MediaPlayer) brings Sonora and your Music library together on iOS 26+ and macOS 26+. Choose **Sign in to Sonora** to connect through Clavis ID. You can listen to your S3 library without granting Music access.
 
+Use **Try Offline Demo** to play the bundled FLAC and test a simulated Pi before signing in. The real Raspberry Pi remote is available to owners whose server grants access.
+
 Search across both sources, play original FLACs and save tracks or whole albums for offline listening. On iPhone, tap the song title in the bottom player to seek or choose an audio output. See [Sonora setup and offline listening](Docs/Sonora.md) for the account rules, build steps and checks.
 
 This branch uses its own bundle identifier. Choose your own development team in Xcode before installing on a device. The upstream release scripts still target the original project.

@@ -13,13 +13,19 @@ class Bundle(unittest.TestCase):
         cls.mac = (bundle/'Contents').is_dir()
         base = bundle/'Contents' if cls.mac else bundle
         cls.info = plistlib.loads((base/'Info.plist').read_bytes())
-        cls.binary = (base/'MacOS' if cls.mac else base)/cls.info['CFBundleExecutable']
+        cls.launcher = (base/'MacOS' if cls.mac else base)/cls.info['CFBundleExecutable']
+        cls.binary = cls.launcher
+        # Xcode can place Debug code in an image linked by a small launcher.
+        links = subprocess.check_output(['xcrun', 'otool', '-L', cls.binary], text=True)
+        dylib = cls.binary.name + '.debug.dylib'
+        if any(line.strip().startswith('@rpath/' + dylib + ' ') for line in links.splitlines()):
+            cls.binary = cls.binary.with_name(dylib)
         symbols = subprocess.check_output(['xcrun','nm','-U',cls.binary])
         cls.symbols = subprocess.check_output(['xcrun','swift-demangle'],input=symbols).decode()
 
     def test_native_app(self):
         self.assertEqual(self.info['CFBundleIdentifier'], 'me.mlnn.TrackfoldSonora')
-        info = subprocess.check_output(['xcrun','vtool','-show-build',self.binary],text=True)
+        info = subprocess.check_output(['xcrun','vtool','-show-build',self.launcher],text=True)
         self.assertRegex(info, r'(?m)^\s+minos 26\.0$')
         if not self.mac:
             self.assertIn('audio',self.info['UIBackgroundModes'])

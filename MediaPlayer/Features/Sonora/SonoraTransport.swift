@@ -9,6 +9,8 @@ struct SonoraTransport: View {
 #if os(macOS)
     @Environment(\.openWindow) private var openWindow
 #else
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.dynamicTypeSize) private var typeSize
     @State private var showDetails = false
 #endif
     @ObservedObject var model: SonoraPlayer
@@ -20,7 +22,8 @@ struct SonoraTransport: View {
         HStack(spacing: 8) {
             Button { showDetails = true } label: { metadata.contentShape(Rectangle()) }
                 .buttonStyle(.plain)
-                .accessibilityHint("Show playback controls")
+                .accessibilityLabel("Open player")
+                .accessibilityValue([model.current?.title, model.current?.artist].compactMap { $0 }.joined(separator: ", "))
             Button(model.isPlaying || model.isPreparing ? "Pause" : "Play",
                    systemImage: model.isPlaying || model.isPreparing ? "pause.fill" : "play.fill",
                    action: model.toggle)
@@ -30,12 +33,18 @@ struct SonoraTransport: View {
         }
         .labelStyle(.iconOnly)
         .font(.title3)
+        .buttonStyle(SonoraTransportButton())
+        .tint(SonoraStyle.accent(scheme))
         .sheet(isPresented: $showDetails) {
-            ViewThatFits(in: .vertical) {
+            ScrollView {
                 details
-                ScrollView { details }
+                    .frame(maxWidth: 450)
+                    .frame(maxWidth: .infinity)
             }
-            .presentationDetents([.medium, .large])
+            .scrollBounceBehavior(.basedOnSize)
+            .defaultScrollAnchor(.center, for: .alignment)
+            .background { if scheme == .dark { SonoraStyle.surface.ignoresSafeArea() } }
+            .tint(SonoraStyle.accent(scheme))
             .presentationDragIndicator(.visible)
         }
 #else
@@ -71,19 +80,38 @@ struct SonoraTransport: View {
 #if os(iOS)
     private var details: some View {
         VStack(spacing: 20) {
+            HStack {
+                Button { showDetails = false } label: {
+                    Image(systemName: "chevron.down").frame(width: 44, height: 44).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Close player")
+                Spacer()
+                Text("Now Playing").font(.headline)
+                Spacer()
+                AudioRoutePickerButton(usesGlassBackground: true)
+            }
             if let track = model.current {
-                SonoraArtwork(model: model, track: track, size: 132)
-                VStack(spacing: 4) {
-                    Text(track.title).font(.headline)
-                    Text(track.artist).font(.subheadline).foregroundStyle(.secondary)
-                    Text(model.saved[track.id] == nil ? "S3 · FLAC" : "S3 · Downloaded")
-                        .font(.caption).foregroundStyle(.secondary)
+                GeometryReader { proxy in
+                    SonoraArtwork(model: model, track: track, size: proxy.size.width)
+                }
+                .aspectRatio(1, contentMode: .fit)
+                .frame(maxWidth: typeSize.isAccessibilitySize ? 180 : 340)
+                VStack(spacing: 6) {
+                    Text(track.title).font(.title.bold()).accessibilityAddTraits(.isHeader)
+                    Text(track.artist).font(.title3).foregroundStyle(.secondary)
+                    Text(track.album).font(.subheadline).foregroundStyle(.secondary)
+                    Text((model.isDemo ? "Demo" : model.saved[track.id] == nil ? "S3" : "Downloaded") +
+                         " · " + track.sonoraFormat)
+                        .font(.caption.bold()).foregroundStyle(SonoraStyle.accent(scheme))
                 }.multilineTextAlignment(.center)
             }
             progress
             controls
         }
-        .padding(24)
+        .padding(.horizontal, 22)
+        .padding(.top, 18)
+        .padding(.bottom, 30)
     }
 #endif
 
@@ -108,7 +136,7 @@ struct SonoraTransport: View {
     }
 
     private var controls: some View {
-        HStack(spacing: 15) {
+        HStack(spacing: controlSpacing) {
             Button("Shuffle", systemImage: "shuffle") {
                 var mode = model.mode
                 mode.shuffle.toggle()
@@ -117,10 +145,20 @@ struct SonoraTransport: View {
             .foregroundStyle(model.mode.shuffle ? Color.accentColor : .secondary)
             Button("Previous", systemImage: "backward.fill") { Task { await model.step(-1) } }
             let active = model.isPlaying || model.isPreparing
+#if os(iOS)
+            Button(action: model.toggle) {
+                Image(systemName: active ? "pause.fill" : "play.fill")
+                    .font(.title).foregroundStyle(SonoraStyle.ink)
+                    .frame(width: 64, height: 64)
+                    .background(SonoraStyle.gold, in: Circle())
+            }
+            .accessibilityLabel(active ? "Pause" : "Play")
+#else
             Button(active ? "Pause" : "Play", systemImage: active ? "pause.fill" : "play.fill", action: model.toggle)
                 .font(.title2)
                 .frame(width: 36, height: 36)
                 .background(.quaternary, in: Circle())
+#endif
             Button("Next", systemImage: "forward.fill") { Task { await model.step(1) } }
             Menu("Repeat", systemImage: model.mode.repeatMode == .one ? "repeat.1" : "repeat") {
                 Picker("Repeat", selection: Binding(
@@ -137,13 +175,38 @@ struct SonoraTransport: View {
 #endif
             .menuIndicator(.hidden)
             .fixedSize()
+#if os(macOS)
             AudioRoutePickerButton()
+#endif
         }
         .font(.title3)
         .labelStyle(.iconOnly)
+#if os(iOS)
+        .buttonStyle(SonoraTransportButton())
+#else
         .buttonStyle(.plain)
+#endif
+    }
+
+    private var controlSpacing: CGFloat {
+#if os(iOS)
+        8
+#else
+        15
+#endif
     }
 }
+
+#if os(iOS)
+private struct SonoraTransportButton: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .frame(minWidth: 44, minHeight: 44)
+            .contentShape(Rectangle())
+            .opacity(configuration.isPressed ? 0.6 : 1)
+    }
+}
+#endif
 
 private struct SonoraProgress: View {
     @ObservedObject var time: PlaybackTimeState
@@ -152,7 +215,9 @@ private struct SonoraProgress: View {
 
     var body: some View {
         PlaybackProgressSlider(playbackTime: time.value, duration: duration, onSeek: onSeek)
+#if os(macOS)
             .controlSize(.small)
+#endif
     }
 }
 #endif

@@ -35,7 +35,8 @@ public struct Album: Identifiable, Hashable, Sendable {
 extension Array where Element == Track {
   /// Build albums from this catalog or an offline copy, without a network request.
   public var albums: [Album] {
-    Dictionary(grouping: self, by: \.folder)
+    var seen = Set<String>()
+    return Dictionary(grouping: filter { seen.insert($0.id).inserted }, by: \.folder)
       .compactMap { Album(folder: $0.key, songs: $0.value) }
       .sorted { ($0.title, $0.artist, $0.folder) < ($1.title, $1.artist, $1.folder) }
   }

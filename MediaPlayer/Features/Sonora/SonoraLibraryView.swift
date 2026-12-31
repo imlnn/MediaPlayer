@@ -12,13 +12,14 @@ struct SharedLibraryView: View {
     @ObservedObject var library: MusicLibraryViewModel
     let player: MusicPlayerViewModel
     @ObservedObject var sonora: SonoraPlayer
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.dynamicTypeSize) private var typeSize
     @State private var scope: CatalogScope = .all
 
     private var sourcePicker: some View {
         Picker("Source", selection: $scope) {
             ForEach(CatalogScope.allCases, id: \.self) { Text($0.rawValue).tag($0) }
         }
-        .pickerStyle(.segmented)
         .labelsHidden()
     }
 
@@ -26,7 +27,11 @@ struct SharedLibraryView: View {
         VStack(spacing: 0) {
 #if os(iOS)
             VStack(spacing: 8) {
-                sourcePicker
+                if typeSize.isAccessibilitySize {
+                    sourcePicker.pickerStyle(.menu)
+                } else {
+                    sourcePicker.pickerStyle(.segmented)
+                }
                 HStack {
                     Picker("Browse", selection: $library.section) {
                         Text("Songs").tag(MusicLibrarySection.songs)
@@ -48,7 +53,7 @@ struct SharedLibraryView: View {
             .padding(.vertical, 6)
 #else
             HStack(spacing: 16) {
-                sourcePicker.frame(maxWidth: 350)
+                sourcePicker.pickerStyle(.segmented).frame(maxWidth: 350)
                 Spacer()
                 if !sonora.progress.isEmpty {
                     ProgressView().controlSize(.small)
@@ -75,6 +80,10 @@ struct SharedLibraryView: View {
                 )
             }
         }
+#if os(iOS)
+        .tint(SonoraStyle.accent(scheme))
+        .background { if scheme == .dark { SonoraStyle.ink.ignoresSafeArea() } }
+#endif
         .onChange(of: library.revealRequest) {
             if library.revealRequest != nil { scope = .music }
         }
@@ -128,6 +137,21 @@ private struct SharedResults: View {
     @State private var rows: [SharedSong] = []
     @State private var groups: [SharedGroup] = []
     @State private var selection: String?
+    @State private var details: SonoraTrack?
+    @State private var piSelection: PiSelection?
+    @Environment(\.colorScheme) private var scheme
+#if os(iOS)
+    @State private var albumID: String?
+    @Environment(\.dynamicTypeSize) private var typeSize
+#endif
+
+    private var showAlbums: Bool {
+#if os(iOS)
+        section == .albums
+#else
+        false
+#endif
+    }
 
     private struct Input: Equatable {
         let revision: Int
@@ -151,7 +175,7 @@ private struct SharedResults: View {
             if rows.isEmpty {
                 empty
             } else if section == .songs {
-                List(rows, selection: $selection) { row in
+                List(quick ? SharedCatalog.quickSearch(rows) : rows, selection: $selection) { row in
                     song(row, in: rows).tag(row.id)
                 }
                 .listStyle(.inset)
@@ -161,14 +185,15 @@ private struct SharedResults: View {
                     return .handled
                 }
             } else {
-                List(groups) { group in
-                    DisclosureGroup {
-                        ForEach(group.songs) { row in song(row, in: group.songs) }
-                    } label: {
-                        header(group)
-                    }
+#if os(iOS)
+                if showAlbums {
+                    albumGrid
+                } else {
+                    groupedList
                 }
-                .listStyle(.inset)
+#else
+                groupedList
+#endif
             }
 #if os(macOS)
             if !quick && !rows.isEmpty {
@@ -187,6 +212,15 @@ private struct SharedResults: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .avoidsPlayerAccessory()
+        .sheet(item: $piSelection) { selection in
+            if let remote = sonora.pi {
+                PiRemoteView(remote: remote, catalog: sonora.catalog, proposed: selection.tracks)
+            }
+        }
+        .onChange(of: sonora.pi == nil) { if sonora.pi == nil { piSelection = nil } }
+        .sheet(item: $details) { track in
+            SonoraTrackInfo(item: track, model: sonora)
+        }
         .onChange(of: input, initial: true) {
             let value = input
             rows = SharedCatalog.songs(music: value.authorized ? library.songs : [], releases: value.releases,
@@ -195,6 +229,128 @@ private struct SharedResults: View {
             selection = nil
         }
     }
+
+    private var groupedList: some View {
+        List(groups) { group in
+            DisclosureGroup {
+                ForEach(group.songs) { row in song(row, in: group.songs) }
+            } label: { header(group) }
+        }
+        .listStyle(.inset)
+    }
+
+#if os(iOS)
+    private var albumGrid: some View {
+        ScrollView {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: typeSize.isAccessibilitySize ? 250 : 140),
+                                          spacing: 16, alignment: .top)], spacing: 22) {
+                ForEach(groups) { group in
+                    Button { albumID = group.id } label: {
+                        VStack(alignment: .leading, spacing: 5) {
+                            if let first = group.songs.first {
+                                GeometryReader { proxy in
+                                    artwork(first, size: proxy.size.width)
+                                }
+                                .aspectRatio(1, contentMode: .fit)
+                                .overlay(alignment: .bottomLeading) {
+                                    if first.remote != nil {
+                                        Text(sonora.isDemo ? "DEMO" : "S3")
+                                            .font(.caption2.bold()).foregroundStyle(SonoraStyle.gold)
+                                            .padding(.horizontal, 7).padding(.vertical, 4)
+                                            .background(.black.opacity(0.82), in: Capsule())
+                                            .padding(8)
+                                    }
+                                }
+                                .padding(.bottom, 4)
+                            }
+                            Text(group.title).font(.headline)
+                            Text(group.albumArtist).font(.subheadline).foregroundStyle(.secondary)
+                        }
+                        .lineLimit(typeSize.isAccessibilitySize ? nil : 2)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(group.title)
+                    .accessibilityValue(group.albumArtist)
+                }
+            }
+            .padding(18)
+        }
+        .navigationDestination(item: $albumID) { id in
+            if let group = groups.first(where: { $0.id == id }) {
+                albumPage(group)
+            }
+        }
+        .onChange(of: groups.map(\.id)) {
+            if let albumID, !groups.contains(where: { $0.id == albumID }) { self.albumID = nil }
+        }
+    }
+
+    private func albumPage(_ group: SharedGroup) -> some View {
+        ScrollView {
+            VStack(spacing: 8) {
+                if let first = group.songs.first {
+                    artwork(first, size: typeSize.isAccessibilitySize ? 156 : 208)
+                        .padding(.vertical, 10)
+                    if let track = first.remote {
+                        Text((sonora.isDemo ? "Demo · " : "S3 · ") + track.sonoraFormat)
+                            .foregroundStyle(SonoraStyle.accent(scheme)).font(.caption.bold())
+                    }
+                    Text(group.title).font(.title.bold()).accessibilityAddTraits(.isHeader)
+                    Text(group.albumArtist).font(.title3).foregroundStyle(.secondary)
+                    if !group.albumDetails.isEmpty {
+                        Text(group.albumDetails).font(.subheadline).foregroundStyle(.secondary)
+                    }
+                    let seconds = group.songs.reduce(0.0) { $0 + ($1.remote.map { Double($0.seconds) } ?? $1.music?.duration ?? 0) }
+                    Text(LibraryItemCountFormatter.tracks(group.songs.count) + " · " +
+                         TrackDurationFormatter.string(from: seconds))
+                        .font(.subheadline).foregroundStyle(.secondary)
+                    Button { play(first, in: group.songs) } label: {
+                        Label("Play Album", systemImage: "play.fill")
+                    }
+                    .buttonStyle(SonoraActionStyle()).frame(maxWidth: 400).padding(.top, 10)
+                    albumActions(group)
+                }
+            }
+            .multilineTextAlignment(.center)
+            .padding(.horizontal, 20)
+            .padding(.bottom, 14)
+            LazyVStack(spacing: 0) {
+                ForEach(group.songs) { row in
+                    Divider()
+                    song(row, in: group.songs)
+                }
+            }
+            .padding(.horizontal, 18)
+        }
+        .background { if scheme == .dark { SonoraStyle.ink.ignoresSafeArea() } }
+        .tint(SonoraStyle.accent(scheme))
+        .navigationTitle("Album")
+        .navigationBarTitleDisplayMode(.inline)
+        .avoidsPlayerAccessory()
+    }
+
+    @ViewBuilder private func albumActions(_ group: SharedGroup) -> some View {
+        let missing = group.albumTracks.filter { sonora.saved[$0.id] == nil && sonora.progress[$0.id] == nil }
+        if !group.albumTracks.isEmpty && !sonora.isDemo {
+            if !missing.isEmpty && sonora.canDownload {
+                Button { Task { await sonora.download(missing) } } label: {
+                    Label("Download Album", systemImage: "arrow.down.circle")
+                }.buttonStyle(SonoraActionStyle(primary: false)).frame(maxWidth: 400)
+            } else if group.albumTracks.contains(where: { sonora.progress[$0.id] != nil }) {
+                ProgressView("Downloading album…")
+            } else if missing.isEmpty {
+                Label("Downloaded", systemImage: "checkmark.circle.fill").foregroundStyle(.secondary)
+            }
+        }
+        if sonora.pi != nil && !group.albumTracks.isEmpty {
+            Button(sonora.isDemo ? "Send Album to Demo Pi…" : "Send Album to Pi…", systemImage: "hifispeaker") {
+                piSelection = PiSelection(tracks: group.albumTracks)
+            }.frame(minHeight: 44)
+        }
+    }
+#endif
 
     @ViewBuilder private var empty: some View {
         if library.isLoading || sonora.isLoading {
@@ -232,7 +388,7 @@ private struct SharedResults: View {
             Spacer()
             if !remote.isEmpty {
                 origin
-                if section == .albums && sonora.connected && !missing.isEmpty {
+                if section == .albums && sonora.canDownload && !missing.isEmpty {
                     Button("Download Album", systemImage: "arrow.down.circle") {
                         Task { await sonora.download(missing) }
                     }
@@ -258,19 +414,19 @@ private struct SharedResults: View {
     }
 
     private var origin: some View {
-        Text("S3").font(.caption.bold())
-            .foregroundStyle(.indigo)
+        Text(sonora.isDemo ? "Demo" : "S3").font(.caption.bold())
+            .foregroundStyle(SonoraStyle.accent(scheme))
             .padding(.horizontal, 7).padding(.vertical, 3)
-            .background(.indigo.opacity(0.13), in: Capsule())
+            .background(SonoraStyle.accent(scheme).opacity(0.13), in: Capsule())
             .help("Sonora · Original FLAC on S3")
     }
 
-    @ViewBuilder private func artwork(_ row: SharedSong) -> some View {
+    @ViewBuilder private func artwork(_ row: SharedSong, size: CGFloat = 40) -> some View {
         if let track = row.remote {
             let representative = row.release?.coverTrack ?? track
-            SonoraArtwork(model: sonora, track: representative, size: 40)
+            SonoraArtwork(model: sonora, track: representative, size: size)
         } else {
-            SongArtwork(artwork: row.music?.artwork, size: 40)
+            SongArtwork(artwork: row.music?.artwork, size: size)
         }
     }
 
@@ -285,7 +441,7 @@ private struct SharedResults: View {
                 play(row, in: context)
             } label: {
                 HStack(spacing: 9) {
-                    artwork(row)
+                    if !showAlbums { artwork(row) }
                     VStack(alignment: .leading, spacing: 3) {
                         HStack(spacing: 5) {
                             if selected { Image(systemName: "waveform").foregroundStyle(.tint) }
@@ -294,7 +450,7 @@ private struct SharedResults: View {
                             }
                             Text(row.title).fontWeight(.medium)
                         }
-                        Text([row.artist, row.album].filter { !$0.isEmpty }.joined(separator: " · "))
+                        Text(showAlbums ? row.artist : [row.artist, row.album].filter { !$0.isEmpty }.joined(separator: " · "))
                             .foregroundStyle(.secondary)
 #if os(iOS)
                             .font(.caption)
@@ -302,7 +458,7 @@ private struct SharedResults: View {
                             .font(.callout)
 #endif
 #if os(iOS)
-                        if let track = row.remote {
+                        if !showAlbums, let track = row.remote {
                             Text(track.sonoraFormat + " · " + TrackDurationFormatter.string(from: Double(track.seconds)))
                                 .foregroundStyle(.secondary).font(.caption2)
                         }
@@ -315,16 +471,20 @@ private struct SharedResults: View {
                         Text(track.sonoraFormat).font(.caption).foregroundStyle(.secondary)
                     }
 #endif
-                    if row.remote != nil { origin }
+                    if showAlbums, let track = row.remote {
+                        Text(TrackDurationFormatter.string(from: Double(track.seconds)))
+                            .font(.caption.monospacedDigit()).foregroundStyle(.secondary).fixedSize()
+                    } else if row.remote != nil { origin }
 #if os(macOS)
                     Text(TrackDurationFormatter.string(from: duration))
                         .monospacedDigit().foregroundStyle(.secondary).frame(width: 46, alignment: .trailing)
 #endif
                 }
+                .frame(minHeight: 44)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            if let track = row.remote {
+            if !sonora.isDemo, let track = row.remote {
                 downloadControl(track)
 #if os(iOS)
                     .frame(width: 44, height: 44)
@@ -343,14 +503,31 @@ private struct SharedResults: View {
         .contextMenu {
             Button("Play") { play(row, in: context) }
             if let track = row.remote {
+                Button("Track Info", systemImage: "info.circle") { details = track }
+                if sonora.isSelected, sonora.current != nil {
+                    Button("Play Next", systemImage: "text.line.first.and.arrowtriangle.forward") {
+                        sonora.enqueue(track, at: .next)
+                    }
+                    Button("Play Last", systemImage: "text.line.last.and.arrowtriangle.forward") {
+                        sonora.enqueue(track, at: .last)
+                    }
+                }
+                if sonora.pi != nil {
+                    Button(sonora.isDemo ? "Play on Demo Pi…" : "Play on Raspberry Pi…") {
+                        piSelection = PiSelection(tracks: [track])
+                    }
+                    if let tracks = row.release?.tracks, tracks.count > 1 {
+                        Button("Send Album to Pi…") { piSelection = PiSelection(tracks: tracks) }
+                    }
+                }
                 if sonora.saved[track.id] != nil {
                     Button("Remove Download") { sonora.removeDownload(track) }
                 } else if sonora.progress[track.id] != nil {
                     Button("Cancel Download") { sonora.cancelDownload(track.id) }
-                } else if sonora.connected {
+                } else if sonora.canDownload {
                     Button("Download for Offline Listening") { Task { await sonora.download([track]) } }
                 }
-                if sonora.connected, let album = row.release?.tracks,
+                if sonora.canDownload, let album = row.release?.tracks,
                    album.contains(where: { sonora.saved[$0.id] == nil && sonora.progress[$0.id] == nil }) {
                     Button("Download Album") { Task { await sonora.download(album) } }
                 }
@@ -410,10 +587,10 @@ private struct SharedResults: View {
     }
 }
 
-private extension SonoraTrack {
+extension SonoraTrack {
     var sonoraFormat: String {
         guard bits > 0, hz > 0 else { return "FLAC" }
-        return "FLAC  \(bits) bit · \((Double(hz) / 1000).formatted()) kHz"
+        return "FLAC · \(bits) bit · \((Double(hz) / 1000).formatted()) kHz"
     }
 }
 

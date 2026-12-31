@@ -49,7 +49,7 @@ struct SharedSong: Identifiable {
         guard !words.isEmpty else { return true }
         var terms = [title, artist, album]
         if let release, let remote {
-            terms += [release.artist, release.genre, release.label, remote.albumArtist,
+            terms += [remote.folder, release.artist, release.genre, release.label, remote.albumArtist,
                       remote.genre, remote.label, remote.album].compactMap { $0 }
             terms += [release.year, release.originalYear, remote.year, remote.originalYear]
                 .compactMap { $0 }.filter { $0 > 0 }.map(String.init)
@@ -110,6 +110,10 @@ struct SharedGroup: Identifiable {
 }
 
 enum SharedCatalog {
+    static func quickSearch(_ rows: [SharedSong]) -> [SharedSong] {
+        Array(rows.prefix(50))
+    }
+
     static func groups(_ rows: [SharedSong], byArtist: Bool) -> [SharedGroup] {
         let sections = Dictionary(grouping: rows) { row -> String in
             if byArtist { return row.artist.folding(options: [.caseInsensitive], locale: .current) }

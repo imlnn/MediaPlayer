@@ -18,6 +18,27 @@ public struct Track: Codable, Identifiable, Hashable, Sendable {
   }
 }
 
+public struct PlayerState: Decodable, Sendable {
+  public enum Status: String, Decodable, Sendable { case play, pause, stop, offline }
+  public let state: Status
+  public let revision: String
+  public let position: Int
+  public let elapsed, duration: Double
+  public let audio: String
+  public let queue: [String]
+  public let foreign, failed: Bool
+}
+
+public enum PiCommand: Sendable {
+  case play(tracks: [String], startAt: Int = 0, replaceForeign: Bool = false)
+  case add(tracks: [String])
+  case jump(position: Int)
+  case remove(position: Int)
+  case playNext(position: Int)
+  case pause, resume, stop, next, previous
+  case seek(seconds: Int)
+}
+
 public struct StreamInfo: Sendable, Equatable {
   public let id: String
   public let size: Int64

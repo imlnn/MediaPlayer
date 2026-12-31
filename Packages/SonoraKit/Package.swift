@@ -5,5 +5,5 @@ let package = Package(
     name: "SonoraKit",
     platforms: [.macOS("26.0"), .iOS("26.0")],
     products: [.library(name: "SonoraKit", targets: ["SonoraKit"])],
-    targets: [.target(name: "SonoraKit"), .testTarget(name: "SonoraKitTests", dependencies: ["SonoraKit"])]
+    targets: [.target(name: "SonoraKit", resources: [.process("Resources")]), .testTarget(name: "SonoraKitTests", dependencies: ["SonoraKit"])]
 )

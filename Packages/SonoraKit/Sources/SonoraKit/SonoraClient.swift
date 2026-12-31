@@ -171,12 +171,40 @@ public actor SonoraClient {
     let reply = try await transport.send(req, limit: limit)
     try Task.checkCancellation()
     guard try store.read()?.id == current.id else { throw CancellationError() }
-    if reply.http.statusCode == 401 || reply.http.statusCode == 403 {
+    // An owner downgraded to listener may still stream and keep downloads.
+    let piRequest = path == "state" || path == "control"
+    if reply.http.statusCode == 401 || (reply.http.statusCode == 403 && !piRequest) {
       rejection = reply.http.statusCode == 401 ? .signInRequired : .forbidden
       try store.save(nil)
     }
     try Self.validate(reply, expected: expected)
     return reply
+  }
+
+  public struct PiController: Sendable {
+    fileprivate let client: SonoraClient
+    fileprivate let sessionID: UUID
+
+    public func playerState() async throws -> PlayerState {
+      let reply = try await client.api("state", limit: 1 << 20, sessionID: sessionID)
+      return try JSONDecoder().decode(PlayerState.self, from: reply.data)
+    }
+
+    public func send(_ command: PiCommand, using state: PlayerState, requestID: UUID = UUID()) async throws {
+      let data = try command.encode(using: state, requestID: requestID)
+      _ = try await client.api("control", method: "POST", body: data, limit: 4096, sessionID: sessionID)
+    }
+  }
+
+  /// A controller belongs to exactly one login, even when the actor is reused.
+  public func piController() async throws -> PiController? {
+    struct Access: Decodable { let can_control_pi: Bool? }
+    let id = try requiredSession().id
+    let response = try await api("access", limit: 4096, sessionID: id)
+    guard try JSONDecoder().decode(Access.self, from: response.data).can_control_pi == true else {
+      return nil
+    }
+    return PiController(client: self, sessionID: id)
   }
 
   public func library() async throws -> [Track] {

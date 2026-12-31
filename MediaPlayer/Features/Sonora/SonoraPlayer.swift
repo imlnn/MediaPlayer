@@ -12,6 +12,7 @@ typealias SonoraFailure = SonoraKit.SonoraError
 protocol SonoraSource {
     var systemPlayback: (any SonoraSystemPlayback)? { get }
     func hasSession() async throws -> Bool
+    func piController() async throws -> SonoraClient.PiController?
     func activatePlayback() throws
     func transfer(_ track: SonoraTrack, write: @MainActor (Data) throws -> Void) async throws
     func signIn(window: ASPresentationAnchor, beforeCommit: @MainActor @Sendable () async throws -> Void) async throws
@@ -21,6 +22,10 @@ protocol SonoraSource {
     func logout() async throws
 }
 
+extension SonoraSource {
+    func piController() async throws -> SonoraClient.PiController? { nil }
+}
+
 struct SonoraAlbum: Identifiable {
     let id: String
     let tracks: [SonoraTrack]
@@ -28,7 +33,9 @@ struct SonoraAlbum: Identifiable {
 
 @MainActor
 private final class LiveSonoraSource: SonoraSource {
-    private let client = SonoraClient()
+    private let client: SonoraClient
+    init(client: SonoraClient = SonoraClient()) { self.client = client }
+    func piController() async throws -> SonoraClient.PiController? { try await client.piController() }
     let systemPlayback: (any SonoraSystemPlayback)? = SonoraMediaCenter()
 
     func activatePlayback() throws {
@@ -68,7 +75,30 @@ final class SonoraPlayer: ObservableObject {
     var current: SonoraTrack? { queue?.current.track }
     var mode: PlaybackMode { queue?.mode ?? PlaybackMode() }
 
-    private let source: any SonoraSource
+    private let account: any SonoraSource
+    private var demo: LiveSonoraSource?
+    private var source: any SonoraSource {
+        if let demo { return demo }
+        return account
+    }
+    var isDemo: Bool { demo != nil }
+    var canDownload: Bool { connected && !isDemo }
+    @Published private(set) var pi: PiRemote?
+
+    func tryDemo() async {
+        guard !hasLibrary, !isLoading, !isDemo else { return }
+        do {
+            demo = LiveSonoraSource(client: try SonoraDemo.makeClient())
+            await refresh()
+            if !connected { demo = nil }
+        } catch { report(error) }
+    }
+
+    private func closePi() {
+        pi?.invalidate()
+        pi = nil
+    }
+
     private let player: AVPlayer
     private var nowPlaying: SonoraNowPlaying?
     private(set) var catalog: [SonoraTrack] = []
@@ -99,6 +129,7 @@ final class SonoraPlayer: ObservableObject {
     @Published private(set) var progress: [String: Double] = [:]
     var hasLibrary: Bool { connected || !saved.isEmpty }
     var storageSummary: String {
+        if isDemo { return "Offline demo" }
         let bytes = saved.values.reduce(Int64(0)) { $0 + $1.size }
         return "\(saved.count) downloaded · " + ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
     }
@@ -118,7 +149,7 @@ final class SonoraPlayer: ObservableObject {
     }
 
     func download(_ tracks: [SonoraTrack]) async {
-        guard connected, let store else { return }
+        guard canDownload, let store else { return }
         errorMessage = nil
         let session = sessionID
         var batch: [Task<Void, Never>] = []
@@ -204,7 +235,7 @@ final class SonoraPlayer: ObservableObject {
 
     init(source: any SonoraSource, player: AVPlayer, root: URL? = nil) {
         store = root.map(SonoraOfflineStore.init)
-        self.source = source
+        self.account = source
         self.player = player
         saved = store?.restore() ?? [:]
         loadSavedTracks()
@@ -334,8 +365,10 @@ final class SonoraPlayer: ObservableObject {
 
     func refresh(signingInFrom window: ASPresentationAnchor? = nil) async {
         guard !isLoading else { return }
+        if isDemo && window != nil { return }
         if let window, !(await replaceAccount(from: window)) { return }
         let session = sessionID
+        closePi()
         isLoading = true
         errorMessage = nil
         defer { if session == sessionID { isLoading = false } }
@@ -368,6 +401,18 @@ final class SonoraPlayer: ObservableObject {
             catalog = tracks
             releases = updated
             repairSavedArtwork()
+            do {
+                guard let controller = try await source.piController(), session == sessionID else { return }
+                pi = PiRemote(client: controller, demo: isDemo) { [weak self] error in
+                    guard let self, self.sessionID == session else { return }
+                    self.closePi()
+                    if error != .forbidden { self.report(error) }
+                }
+            } catch let error as SonoraFailure where [.signInRequired, .forbidden, .localSessionExpired].contains(error) {
+                if session == sessionID { report(error) }
+            } catch {
+                // Older servers and transient access errors leave playback available.
+            }
         } catch {
             guard session == sessionID else { return }
             if !saved.isEmpty, (error is URLError || error as? SonoraFailure == .serviceUnavailable) {
@@ -378,6 +423,10 @@ final class SonoraPlayer: ObservableObject {
     }
 
     func disconnect() async {
+        if isDemo {
+            clearSession(purge: false)
+            return
+        }
         clearSession()
         isLoading = true
         defer { isLoading = false }
@@ -386,6 +435,9 @@ final class SonoraPlayer: ObservableObject {
     }
 
     private func clearSession(purge: Bool = true) {
+        closePi()
+        let clearFiles = purge && !isDemo
+        demo = nil
         for job in jobs.values { job.task.cancel() }
         jobs.removeAll()
         lastTransfer = nil
@@ -395,7 +447,7 @@ final class SonoraPlayer: ObservableObject {
         stop()
         queue = nil
         errorMessage = nil
-        if purge {
+        if clearFiles {
             saved = [:]
             do { try store?.clear() }
             catch { errorMessage = "Couldn’t remove offline files from this device." }
@@ -657,6 +709,13 @@ final class SonoraPlayer: ObservableObject {
             return
         }
         await prepareCurrent()
+    }
+
+    func enqueue(_ track: SonoraTrack, at placement: QueuePlacement) {
+        guard isSelected, queue != nil, let available = onlineTracks[track.id] ?? saved[track.id],
+              available.size == track.size else { return }
+        queue?.enqueue([available], at: placement)
+        nowPlaying?.update()
     }
 
     func setMode(_ mode: PlaybackMode) {

@@ -61,3 +61,10 @@ class SonoraIntegration(unittest.TestCase):
         self.assertIn('send(.sonora)', commands)
         self.assertIn('case .sonora:', view)
         self.assertIn('viewDidMoveToWindow', view)
+
+    def test_quick_search_has_its_own_remote_presenter(self):
+        # Quick search is itself a sheet on iOS, and a separate window on Mac.
+        view = (ROOT / 'MediaPlayer/Features/Sonora/SonoraLibraryView.swift').read_text()
+        results = view.split('private struct SharedResults: View {', 1)[1]
+        self.assertIn('PiRemoteView(remote:', results)
+        self.assertNotIn('sonora.piSelection =', results)

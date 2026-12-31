@@ -1,8 +1,27 @@
 # Sonora in Trackfold on iOS and macOS
 
-Open the library and choose **Sign in to Sonora** in the toolbar. On Mac you can also press ⇧⌘S. Approve access in the Clavis ID browser sheet for [Sonora](https://music.mlnn.me/). It can reuse the browser sign-in. Trackfold keeps its session in Keychain. Signing in, browsing and refreshing leave current playback alone. Apple Music permission is optional. To add Music songs, select **Connect Music Library** from the Sonora account menu or open the Music filter.
+Choose **Sign in to Sonora** on the welcome screen or in the library toolbar. On Mac you can also press ⇧⌘S. Approve access in the Clavis ID browser sheet for [Sonora](https://music.mlnn.me/). It can reuse the browser sign-in. Trackfold keeps its session in Keychain. Signing in, browsing and refreshing leave current playback alone. Apple Music permission is optional. To add Music songs, select **Connect Music Library** from the Sonora account menu or open the Music filter.
 
-The Songs, Albums and Artists views combine both catalogs. Search matches words in the title, artist and album. S3 also supports album artist, genre, label, release year and original year. **All**, **Music**, **S3** and **Downloaded** change the source filter. S3 indicates where a track came from. A checkmark means the original is also available on this device. Choose a song to play. The chosen source builds its own queue. Selecting a Music song pauses Sonora and vice versa. Favorites, playlists, smart collections and tag editing remain Music features. On Mac, the mini player, menu bar and shortcuts control the active source.
+The Songs, Albums and Artists views combine both catalogs. Search matches words in the title, artist and album. S3 also supports folder, album artist, genre, label, release year and original year. **All**, **Music**, **S3** and **Downloaded** change the source filter. S3 indicates where a track came from. A checkmark means the original is also available on this device. Choose a song to play. The chosen source builds its own queue. Selecting a Music song pauses Sonora and vice versa. Favorites, playlists, smart collections and tag editing remain Music features. On Mac, the mini player, menu bar and shortcuts control the active source.
+
+## Try without signing in
+
+Choose **Try Offline Demo** from the welcome screen or library toolbar when signed out. Open **Soundcheck**, then **Play Album** to hear *Tide*, an 18-second 16-bit, 48 kHz FLAC. The demo has its own in-memory session, cover and simulated Pi. Download controls stay hidden. **Leave Demo** in the account menu clears this temporary session and its queues.
+
+## Library and queue
+
+Quick Search displays the first 50 results and keeps the full matching selection available for playback. Hold or secondary-click a Sonora song for **Track Info**. During Sonora playback, **Play Next** and **Play Last** place a separate occurrence in the local queue. A track can appear more than once.
+
+## Raspberry Pi
+
+The account menu offers **Raspberry Pi** only when the server explicitly grants `can_control_pi` for the current session. A listener can stream and download independently. The demo identifies its simulated device as **Demo Pi**.
+
+1. Open a song’s menu and choose **Play on Raspberry Pi…** or send the album. Check the selection and current queue in the remote.
+2. **Add to Pi Queue** appends the selection. **Play on Pi…** requires confirmation to replace the queue, including queues owned by another player. Selections have a 300-track limit. The current queue and selection together can have up to 2,500 entries.
+3. Use the remote to pause, skip, seek or stop. Its queue menu can jump to an occurrence, move it next or remove it. Local playback continues independently. Closing the remote and signing out do not stop the Pi.
+4. After a conflict or network failure, check the latest queue before trying again. Commands carry the revision and a request ID. Commands are never retried automatically.
+
+The Pi view, offline fixture and command codec come from [the upstream Sonora work](https://github.com/panandafog/MediaPlayer/commit/78def48). They use the existing `Packages/SonoraKit` package, catalog, Clavis session and audio engine.
 
 ## Listening on iPhone
 
@@ -56,9 +75,9 @@ The player retains up to 128 recent thumbnails and 32 MiB of encoded images for 
 
 Use Xcode 26 or newer. Open `MediaPlayer.xcodeproj`, choose the **MediaPlayer** scheme, then select **My Mac**, an iOS 26 simulator or your iPhone. The minimum OS for the app is 26.0. The test target uses iOS 26.5 or macOS 26.3. Install an iOS simulator runtime in Xcode Settings → Components to build the iOS asset catalog and run simulator tests. Select your Apple development team for device signing. The fork uses `me.mlnn.TrackfoldSonora`. Do not use the upstream signing profiles.
 
-Both platforms use the local listener package in `Packages/SonoraKit`. The app uses Trackfold’s existing TagLibSwift dependency on Mac. The `me.mlnn.music` callback is registered in `MediaPlayer/Info-iOS.plist` and `MediaPlayer/Info-macOS.plist`. Avoid installing two builds that register the same callback on one device. The Mac sandbox allows outgoing connections. No client secret, S3 key or Raspberry Pi command is needed.
+Both platforms use the shared local package in `Packages/SonoraKit`. The app uses Trackfold’s existing TagLibSwift dependency on Mac. The `me.mlnn.music` callback is registered in `MediaPlayer/Info-iOS.plist` and `MediaPlayer/Info-macOS.plist`. Avoid installing two builds that register the same callback on one device. The Mac sandbox allows outgoing connections. The app never needs an S3 key or a client secret.
 
-Run **SonoraTests** in MediaPlayerTests with the selected destination. The fixtures use a fake source and temporary files. Run the iOS launch test on a fresh install with no saved session. The package and configuration checks run from the project root.
+Run **SonoraTests** and **SonoraIntegrationTests** in MediaPlayerTests with the selected destination. The fixtures use a fake source and temporary files. Run the iOS launch test on a fresh install with no saved session. The package and configuration checks run from the project root.
 
 ```sh
 swift test --package-path Packages/SonoraKit
