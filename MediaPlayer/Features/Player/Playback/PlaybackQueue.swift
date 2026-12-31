@@ -59,6 +59,23 @@ struct PlaybackQueue<Track> {
         for i in entries.indices { entries[i].track = transform(entries[i].track) }
     }
 
+    /// Keep surviving occurrences in their playback order. Never silently advance the current item.
+    func reconciled(_ resolve: (Track) -> Track?) -> Self? {
+        let selected = current.id
+        var result = self
+        result.entries = entries.compactMap { entry in
+            guard let track = resolve(entry.track) else { return nil }
+            return Entry(id: entry.id, track: track, source: entry.source)
+        }
+        guard let position = result.entries.firstIndex(where: { $0.id == selected }) else { return nil }
+        result.index = position
+        if mode.shuffle {
+            let survivors = Set(result.entries.map(\.id))
+            result.originalOrder.removeAll { !survivors.contains($0) }
+        }
+        return result
+    }
+
     mutating func setMode(_ newMode: PlaybackMode) {
         defer { mode = newMode }
         guard newMode.shuffle != mode.shuffle else { return }
