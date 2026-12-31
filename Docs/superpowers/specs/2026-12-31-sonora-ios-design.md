@@ -25,3 +25,11 @@ Exercise expiration between two ranges, on refresh, when preparing a stream and 
 ## Accurate FLAC positioning
 
 A seek on a variable bitrate recording must start at the requested content on both paths. Test using a generated tone whose frequency changes each second. Compare the decoded samples against the source after a forward and a backward seek on the same asset. Enabling accurate timing must keep range reads bounded and avoid reading the entire long track just to prepare playback. Keep offline requests local. Avoid polling or altering the audio route on a sleeping host.
+
+## Listening with the screen locked
+
+The same SonoraPlayer must own the transport in Trackfold, Control Center and the iPhone Lock Screen. After successful activation, show the current title, performer, album, artwork where available, queue position, elapsed time, playback rate and duration. Use only display metadata. Never pass a source URL, session, storage path or S3 key to system controls. Keep the cached picture available offline. An updated catalog must refresh the visible information without replacing the current AVPlayer item.
+
+Connect play, pause, toggle, previous, next and position changes to the existing player and queue. Repeated play and pause commands must be idempotent. Reject nonfinite positions, preserve the normal seek bounds and honor the queue repeat setting. Commands from an old item or session must not affect a later item. Browsing, denied audio activation and downloads alone must not claim controls. Clear metadata and unregister only Sonora’s handlers on switching to Music, stopping, losing access or signing out. A late picture or queued command cannot reacquire controls.
+
+Exercise a fake system sink and an isolated player on the shared model. Inspect both compiled platforms for the media adapter. Keep physical headset, lock screen and route checks as device tests.

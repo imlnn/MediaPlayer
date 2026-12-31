@@ -7,6 +7,7 @@ import AppKit
 #endif
 import SonoraKit
 import AVFoundation
+import MediaPlayer
 import Foundation
 import Testing
 import Synchronization
@@ -45,7 +46,46 @@ private final class SeekRecorder: AVPlayer, @unchecked Sendable {
 }
 
 @MainActor
+private final class TestSystemPlayback: SonoraSystemPlayback {
+    var handler: SonoraCommandHandler?
+    var info: [String: Any] = [:]
+    var starts = 0
+    var canAdvance = false
+
+    func begin(player: AVPlayer, send: @escaping SonoraCommandHandler) {
+        starts += 1
+        handler = send
+    }
+    func update(_ info: [String: Any], canAdvance: Bool) {
+        self.info = info
+        self.canAdvance = canAdvance
+    }
+    func end() {
+        handler = nil
+        info = [:]
+    }
+}
+
+private final class SystemTestPlayer: AVPlayer, @unchecked Sendable {
+    private let playing = Mutex(false)
+    let seeks = Mutex<[Double]>([])
+    override func play() { playing.withLock { $0 = true } }
+    override func pause() { playing.withLock { $0 = false } }
+    override var timeControlStatus: AVPlayer.TimeControlStatus {
+        playing.withLock { $0 ? .playing : .paused }
+    }
+    override var rate: Float {
+        get { playing.withLock { $0 ? 1 : 0 } }
+        set { playing.withLock { $0 = newValue > 0 } }
+    }
+    override func seek(to time: CMTime, toleranceBefore: CMTime, toleranceAfter: CMTime) {
+        seeks.withLock { $0.append(time.seconds) }
+    }
+}
+
+@MainActor
 private final class FakeMusicSource: SonoraSource {
+    var systemPlayback: (any SonoraSystemPlayback)?
     var tracks: [SonoraTrack]
     var active = true
     var failLogout = false
@@ -208,6 +248,173 @@ struct SonoraTests {
         return try JSONDecoder().decode(SonoraTrack.self, from: JSONSerialization.data(withJSONObject: object))
     }
 
+    private func systemFixture(root: URL? = nil) throws
+        -> (SonoraPlayer, FakeMusicSource, SystemTestPlayer, TestSystemPlayback) {
+        let engine = SystemTestPlayer()
+        let source = try FakeMusicSource()
+        let system = TestSystemPlayback()
+        source.systemPlayback = system
+        let model = SonoraPlayer(source: source, player: engine, root: root)
+        model.isSelected = true
+        return (model, source, engine, system)
+    }
+
+    @Test func systemPlaybackUsesOfflineCoverWithoutRequestingMusicOrS3() async throws {
+        let root = storage()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (online, source, _, system) = try systemFixture(root: root)
+        let bytes = try testRecording()
+        source.recording = bytes
+        source.tracks = try edition(size: bytes.count)
+        await online.refresh()
+        let song = source.tracks[0]
+        await online.download([song])
+        #expect(system.starts == 0)
+        let (offline, server, _, output) = try systemFixture(root: root)
+        server.active = false
+        await offline.refresh()
+        await offline.play([song], at: 0)
+        #expect(output.info[MPMediaItemPropertyTitle] as? String == song.title)
+        try await waitForCondition { output.info[MPMediaItemPropertyArtwork] is MPMediaItemArtwork }
+        #expect(server.artworkCalls == 0)
+        #expect(server.requests.isEmpty)
+        offline.removeDownload(song)
+        #expect(output.info.isEmpty)
+        #expect(output.handler == nil)
+    }
+
+    @Test func systemPlaybackPublishesOnlyAfterActivationAndFollowsRetagging() async throws {
+        let (model, source, engine, system) = try systemFixture()
+        await model.refresh()
+        #expect(system.starts == 0)
+        source.denyAudio = true
+        await model.play(source.tracks, at: 1)
+        #expect(system.handler == nil)
+        source.denyAudio = false
+        model.toggle()
+        #expect(system.starts == 1)
+        #expect(system.info[MPMediaItemPropertyTitle] as? String == "Song 2")
+        #expect(system.info[MPMediaItemPropertyArtist] as? String == "Café")
+        #expect(system.info[MPMediaItemPropertyAlbumTitle] as? String == "Same title")
+        #expect(system.info[MPNowPlayingInfoPropertyPlaybackQueueIndex] as? Int == 1)
+        #expect(system.info[MPNowPlayingInfoPropertyPlaybackQueueCount] as? Int == 3)
+        #expect(system.info[MPMediaItemPropertyPlaybackDuration] as? Double == 20)
+        #expect(system.info[MPNowPlayingInfoPropertyPlaybackRate] as? Double == 1)
+        #expect(system.info[MPNowPlayingInfoPropertyAssetURL] == nil)
+        #expect(system.info[MPNowPlayingInfoPropertyExternalContentIdentifier] == nil)
+        let item = try #require(engine.currentItem)
+        source.tracks = try edition()
+        await model.refresh()
+        #expect(system.info[MPMediaItemPropertyTitle] as? String == "Intro")
+        #expect(system.info[MPMediaItemPropertyArtist] as? String == "Solo")
+        #expect(system.info[MPMediaItemPropertyAlbumTitle] as? String == "Coast")
+        #expect(system.starts == 1)
+        #expect(engine.currentItem === item)
+        try await waitForCondition { system.info[MPMediaItemPropertyArtwork] is MPMediaItemArtwork }
+        model.leave()
+        #expect(system.handler == nil)
+        #expect(system.info.isEmpty)
+    }
+
+    @Test func systemPlaybackHandlesTransportAndIgnoresOldCommands() async throws {
+        let (model, source, engine, system) = try systemFixture()
+        await model.refresh()
+        await model.play(source.tracks, at: 1)
+        let send = try #require(system.handler)
+        await send(.play)
+        #expect(source.audioActivations == 1)
+        await send(.pause)
+        await send(.pause)
+        #expect(engine.rate == 0)
+        #expect(system.info[MPNowPlayingInfoPropertyPlaybackRate] as? Double == 0)
+        await send(.seek(.nan))
+        await send(.seek(900))
+        await send(.seek(4.5))
+        #expect(engine.seeks.withLock { $0 } == [20, 4.5])
+        #expect(system.info[MPNowPlayingInfoPropertyElapsedPlaybackTime] as? Double == 4.5)
+        await send(.play)
+        await send(.play)
+        #expect(source.audioActivations == 2)
+        await send(.toggle)
+        #expect(engine.rate == 0)
+        await send(.toggle)
+        #expect(engine.rate == 1)
+        await send(.next)
+        #expect(model.current?.id == "t-3")
+        #expect(!system.canAdvance)
+        let last = try #require(system.handler)
+        await send(.previous)
+        await send(.pause)
+        #expect(engine.rate == 1)
+        #expect(model.current?.id == "t-3")
+        await last(.next)
+        #expect(model.current?.id == "t-3")
+        model.setMode(PlaybackMode(repeatMode: .queue))
+        #expect(system.canAdvance)
+        await last(.next)
+        #expect(model.current?.id == "t-1")
+        let first = try #require(system.handler)
+        await first(.previous)
+        #expect(model.current?.id == "t-3")
+        let stale = try #require(system.handler)
+        model.leave()
+        await stale(.play)
+        await stale(.next)
+        #expect(engine.rate == 0)
+        #expect(system.info.isEmpty)
+        #expect(system.handler == nil)
+    }
+
+    @Test func systemPlaybackCannotRestartWhenASlowSkipLosesOwnership() async throws {
+        let (model, source, player, system) = try systemFixture()
+        await model.refresh()
+        await model.play(source.tracks, at: 1)
+        let old = try #require(system.handler)
+        source.blockFirst = true
+        let pending = Task { await old(.previous) }
+        try await waitForCondition { source.gate != nil }
+        model.leave()
+        #expect(system.info.isEmpty)
+        model.isSelected = true
+        await model.play(source.tracks, at: 2)
+        source.gate?.resume()
+        source.gate = nil
+        await pending.value
+        await old(.pause)
+        #expect(model.current?.id == "t-3")
+        #expect(player.rate == 1)
+        #expect(system.starts == 2)
+        #expect(system.info[MPMediaItemPropertyTitle] as? String == "Song 3")
+        model.leave()
+    }
+
+    @Test(arguments: ["logout", "denial", "end", "leave"])
+    func systemPlaybackRetiresLateArtworkAndCommands(reason: String) async throws {
+        let (model, source, player, system) = try systemFixture()
+        await model.refresh()
+        source.pausePicture = true
+        await model.play(source.tracks, at: 2)
+        let old = try #require(system.handler)
+        try await waitForCondition { source.artGate != nil }
+        switch reason {
+        case "logout": await model.disconnect()
+        case "denial":
+            source.rejectLibrary = true
+            await model.refresh()
+        case "end": await model.finished(try #require(player.currentItem))
+        default: model.leave()
+        }
+        source.artGate?.resume()
+        source.artGate = nil
+        await old(.play)
+        await old(.previous)
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(system.info.isEmpty)
+        #expect(system.handler == nil)
+        #expect(player.rate == 0)
+        #expect(source.audioActivations == 1)
+    }
+
     @Test func activateAudioOnlyOnPlayAndResumeAndAllowRetry() async throws {
         let (model, source, engine) = try fixture()
         await model.refresh()
@@ -345,7 +552,7 @@ struct SonoraTests {
         }
     }
 
-    private func waitForArtwork(_ ready: () -> Bool) async throws {
+    private func waitForCondition(_ ready: () -> Bool) async throws {
         for _ in 0..<200 where !ready() { try await Task.sleep(for: .milliseconds(5)) }
         try #require(ready())
     }
@@ -367,7 +574,7 @@ struct SonoraTests {
         source.picture = try makeTestCover(width: 4)
         source.tracks = try release.map { $0.folder == "a" ? try replacingCover($0, with: custom) : $0 }
         await model.refresh()
-        try await waitForArtwork { FileManager.default.fileExists(atPath: store.artworkFile(custom).path) }
+        try await waitForCondition { FileManager.default.fileExists(atPath: store.artworkFile(custom).path) }
         #expect(source.artworkIDs == ["art", custom])
         #expect(thumbnails(root).count == 1)
         let (cold, offline, _) = try fixture(root: root)
@@ -379,7 +586,7 @@ struct SonoraTests {
         source.tracks = release
         source.picture = original
         await model.refresh()
-        try await waitForArtwork { FileManager.default.fileExists(atPath: store.artworkFile("art").path) }
+        try await waitForCondition { FileManager.default.fileExists(atPath: store.artworkFile("art").path) }
         #expect(source.artworkIDs == ["art", custom, "art"])
         #expect(try Data(contentsOf: store.artworkFile("art")) == original)
         #expect(thumbnails(root).count == 1)
@@ -403,17 +610,17 @@ struct SonoraTests {
         await model.download([song])
         #expect(thumbnails(root).isEmpty)
         await model.refresh()
-        try await waitForArtwork { source.artworkCalls >= 2 }
+        try await waitForCondition { source.artworkCalls >= 2 }
         #expect(model.errorMessage == nil)
         #expect(model.localFile(song) != nil)
         source.artworkFailure = nil
         await model.refresh()
-        try await waitForArtwork { !thumbnails(root).isEmpty }
+        try await waitForCondition { !thumbnails(root).isEmpty }
         let thumb = try #require(thumbnails(root).first)
         #expect(try Data(contentsOf: thumb) == source.picture)
         try Data("invalid".utf8).write(to: thumb)
         await model.refresh()
-        try await waitForArtwork { (try? Data(contentsOf: thumb)) == source.picture }
+        try await waitForCondition { (try? Data(contentsOf: thumb)) == source.picture }
         #expect(source.artworkIDs == ["art", "art", "art", "art"])
         #expect(source.transferCount == 1)
         #expect(try fixture(root: storage()).0.saved.isEmpty)
@@ -430,7 +637,7 @@ struct SonoraTests {
         source.tracks[0] = try replacingCover(song, with: "art-delayed")
         await model.refresh()
         #expect(!model.isLoading)
-        try await waitForArtwork { source.artGate != nil }
+        try await waitForCondition { source.artGate != nil }
         let gate = try #require(source.artGate)
         let visible = Task { await model.cover(song) }
         try await Task.sleep(for: .milliseconds(30))
@@ -442,7 +649,7 @@ struct SonoraTests {
         gate.resume()
         #expect(await visible.value == nil)
         let target = SonoraOfflineStore(root: root).artworkFile("art-current")
-        try await waitForArtwork { FileManager.default.fileExists(atPath: target.path) }
+        try await waitForCondition { FileManager.default.fileExists(atPath: target.path) }
         #expect(source.artworkIDs == ["art", "art-delayed", "art-current"])
         #expect(thumbnails(root).count == 1)
         #expect(try Data(contentsOf: target) == source.picture)
@@ -461,13 +668,13 @@ struct SonoraTests {
             if action == "deny" {
                 source.artworkFailure = .forbidden
                 await model.refresh()
-                try await waitForArtwork { !model.hasLibrary }
+                try await waitForCondition { !model.hasLibrary }
                 #expect(!FileManager.default.fileExists(atPath: root.path))
                 continue
             }
             source.pausePicture = true
             await model.refresh()
-            try await waitForArtwork { source.artGate != nil }
+            try await waitForCondition { source.artGate != nil }
             let gate = try #require(source.artGate)
             let visible = Task { await model.cover(song) }
             try await Task.sleep(for: .milliseconds(25))
@@ -1186,13 +1393,9 @@ struct SonoraTests {
         #expect(calls.allSatisfy { $0.1 == .zero && $0.2 == .zero })
     }
 
-    @Test func savedFLACUsesPreciseTimingWithoutNetwork() async throws {
-        let root = storage()
-        let file = root.appendingPathExtension("flac")
-        defer {
-            try? FileManager.default.removeItem(at: root)
-            try? FileManager.default.removeItem(at: file)
-        }
+    private func testRecording() throws -> Data {
+        let file = storage().appendingPathExtension("flac")
+        defer { try? FileManager.default.removeItem(at: file) }
         let audio = try AVAudioFile(forWriting: file, settings: [
             AVFormatIDKey: kAudioFormatFLAC, AVSampleRateKey: 48_000, AVNumberOfChannelsKey: 1
         ])
@@ -1202,7 +1405,13 @@ struct SonoraTests {
         for frame in 0..<48_000 { samples[frame] = Float(0.05 * sin(Double(frame) / 30)) }
         try audio.write(from: buffer)
         audio.close()
-        let bytes = try Data(contentsOf: file)
+        return try Data(contentsOf: file)
+    }
+
+    @Test func savedFLACUsesPreciseTimingWithoutNetwork() async throws {
+        let root = storage()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let bytes = try testRecording()
         let (model, source, _) = try fixture(root: root)
         source.recording = bytes
         source.tracks = try edition(size: bytes.count)

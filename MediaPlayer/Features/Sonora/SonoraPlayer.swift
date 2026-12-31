@@ -10,6 +10,7 @@ typealias SonoraFailure = SonoraKit.SonoraError
 
 @MainActor
 protocol SonoraSource {
+    var systemPlayback: (any SonoraSystemPlayback)? { get }
     func hasSession() async throws -> Bool
     func activatePlayback() throws
     func transfer(_ track: SonoraTrack, write: @MainActor (Data) throws -> Void) async throws
@@ -28,6 +29,7 @@ struct SonoraAlbum: Identifiable {
 @MainActor
 private final class LiveSonoraSource: SonoraSource {
     private let client = SonoraClient()
+    let systemPlayback: (any SonoraSystemPlayback)? = SonoraMediaCenter()
 
     func activatePlayback() throws {
 #if os(iOS)
@@ -66,6 +68,7 @@ final class SonoraPlayer: ObservableObject {
 
     private let source: any SonoraSource
     private let player: AVPlayer
+    private var nowPlaying: SonoraNowPlaying?
     private(set) var catalog: [SonoraTrack] = []
     private var artwork = SonoraArtworkCache()
     private var coverJobs: [String: Task<Data?, Never>] = [:]
@@ -184,7 +187,7 @@ final class SonoraPlayer: ObservableObject {
                     if self.queue == nil {
                         stop()
                         isSelected = false
-                    }
+                    } else { nowPlaying?.update() }
                 }
             } else {
                 reconcileArtwork()
@@ -205,7 +208,10 @@ final class SonoraPlayer: ObservableObject {
         loadSavedTracks()
         player.publisher(for: \.timeControlStatus)
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] status in self?.isPlaying = status != .paused }
+            .sink { [weak self] status in
+                self?.isPlaying = status != .paused
+                self?.nowPlaying?.update()
+            }
             .store(in: &observations)
         Timer.publish(every: 0.4, on: .main, in: .common).autoconnect()
             .sink { [weak self] _ in
@@ -316,6 +322,7 @@ final class SonoraPlayer: ObservableObject {
                     isSelected = false
                 }
                 self.queue = refreshed
+                nowPlaying?.update()
             }
             catalog = tracks
             releases = updated
@@ -492,7 +499,13 @@ final class SonoraPlayer: ObservableObject {
         await prepareCurrent()
     }
 
+    private func releaseSystemControls() {
+        nowPlaying?.end()
+        nowPlaying = nil
+    }
+
     private func stop() {
+        releaseSystemControls()
         requestID = UUID()
         preparation?.cancel()
         preparation = nil
@@ -505,7 +518,12 @@ final class SonoraPlayer: ObservableObject {
 
     func leave() {
         // Preserve the position of a loaded item but invalidate any pending start.
-        if isPreparing { stop() } else { player.pause() }
+        if isPreparing {
+            stop()
+        } else {
+            releaseSystemControls()
+            player.pause()
+        }
         isSelected = false
     }
 
@@ -541,6 +559,15 @@ final class SonoraPlayer: ObservableObject {
 
     private func observe(_ item: AVPlayerItem) {
         let notifications = NotificationCenter.default
+        let timing = item.publisher(for: \.duration).map { _ in () }
+        let jumped = notifications.publisher(for: .AVPlayerItemTimeJumped, object: item).map { _ in () }
+        timing.merge(with: jumped)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self, weak item] in
+                guard let self, let item, player.currentItem === item else { return }
+                nowPlaying?.update()
+            }
+            .store(in: &itemObservations)
         notifications.publisher(for: .AVPlayerItemDidPlayToEndTime, object: item)
             .sink { [weak self] _ in Task { @MainActor in await self?.finished(item) } }
             .store(in: &itemObservations)
@@ -591,13 +618,20 @@ final class SonoraPlayer: ObservableObject {
         await prepareCurrent()
     }
 
-    func setMode(_ mode: PlaybackMode) { queue?.setMode(mode) }
+    func setMode(_ mode: PlaybackMode) {
+        queue?.setMode(mode)
+        nowPlaying?.update()
+    }
 
     private func startPlayback() {
         do {
             try source.activatePlayback()
             errorMessage = nil
             player.play()
+            if nowPlaying == nil, let output = source.systemPlayback {
+                nowPlaying = SonoraNowPlaying(model: self, player: player, output: output)
+            }
+            nowPlaying?.update()
         } catch {
             player.pause()
             errorMessage = "Couldn’t start audio. Check the output and tap Play to retry."
@@ -611,13 +645,17 @@ final class SonoraPlayer: ObservableObject {
             let request = requestID
             Task { if request == requestID { await prepareCurrent() } }
         } else if player.timeControlStatus == .paused { startPlayback() }
-        else { player.pause() }
+        else {
+            player.pause()
+            nowPlaying?.update()
+        }
     }
 
     func seek(_ seconds: TimeInterval) {
         let position = PlaybackProgress.normalizedTime(seconds, duration: duration)
         let time = CMTime(seconds: position, preferredTimescale: 600)
         player.seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero)
+        nowPlaying?.update(elapsed: position)
     }
 
     private func report(_ error: Error) {

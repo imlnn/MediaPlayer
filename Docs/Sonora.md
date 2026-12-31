@@ -10,6 +10,12 @@ Use the source picker below the search field and the Songs, Albums and Artists m
 
 Tap the download arrow beside a song or album. Touch and hold a song to see more actions. Open **Downloaded** for offline listening. Use the account menu to sign out and remove local copies. Neither signing out nor deleting a download changes S3.
 
+## System playback controls
+
+Start an S3 song in Trackfold to use the iPhone Lock Screen, Control Center or Mac media keys. The system shows the song, performer, album and available cover. Pause, resume, skip or seek in the same queue as the app. A downloaded song can show its saved cover without a connection.
+
+Switching to Music, reaching the end of the queue, signing out or losing access releases Sonora’s controls. The app only sends display information to the system. The storage location and session stay private.
+
 ## Multi-disc releases
 
 Sonora identifies each release by the exact library folder, including when two editions share a title. The Albums view uses album credits and the first available cover in disc order. Song rows and Artists keep each performer. When tags differ, album details use the first populated value in disc order. Unknown years are hidden. The album queue and offline catalog sort by disc then track, with missing disc numbers treated as disc one. Search limits playback to the visible rows. **Download Album** always saves the complete S3 release, even from a search result.

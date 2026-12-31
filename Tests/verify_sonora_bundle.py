@@ -34,6 +34,14 @@ class Bundle(unittest.TestCase):
             self.assertTrue('SonoraWindowReader' in self.symbols)
             self.assertTrue('AVAudioSession' in self.symbols)
 
+    def test_system_playback(self):
+        imports = subprocess.check_output(['xcrun', 'nm', '-u', self.binary], text=True)
+        for symbol in ['MPMediaItemPropertyTitle', 'MPMediaItemPropertyArtwork',
+                       'MPNowPlayingInfoPropertyElapsedPlaybackTime',
+                       'MPRemoteCommandCenter' if self.mac else 'MPNowPlayingSession']:
+            with self.subTest(symbol=symbol):
+                self.assertTrue(symbol in imports, f'No system playback link for {symbol}')
+
     def test_quick_search_includes_both_sources(self):
         self.assertTrue('SharedQuickSearch.body' in self.symbols, 'Quick Search cannot show S3 tracks')
 
