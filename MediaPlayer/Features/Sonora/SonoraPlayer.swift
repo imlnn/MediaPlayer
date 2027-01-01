@@ -139,7 +139,19 @@ final class SonoraPlayer: ObservableObject {
 
 #if DEBUG
     private static let log = Logger(subsystem: "Trackfold", category: "Playback")
-    private var loggedProgress = false
+    private struct Startup {
+        let start: ContinuousClock.Instant
+        let position: TimeInterval
+        var prepared = 0
+        var activated = 0
+        var play = 0
+
+        var elapsed: Int {
+            let time = start.duration(to: .now).components
+            return Int(time.seconds * 1000 + time.attoseconds / 1_000_000_000_000_000)
+        }
+    }
+    private var startup: Startup?
 #endif
     private var nowPlaying: SonoraNowPlaying?
     private(set) var catalog: [SonoraTrack] = []
@@ -708,6 +720,9 @@ final class SonoraPlayer: ObservableObject {
     }
 
     private func cancelPlaybackIntent() {
+#if DEBUG
+        startup = nil
+#endif
         wantsPlayback = false
         waitingSince = nil
         isBuffering = false
@@ -746,8 +761,14 @@ final class SonoraPlayer: ObservableObject {
 
     private func prepareCurrent(at position: TimeInterval = 0, attempt: Int = 0) async {
         guard isSelected, hasLibrary, let current else { return }
+#if DEBUG
+        let started = ContinuousClock.now
+#endif
         if player.status == .failed { retirePlayer() }
         stop(keeping: position)
+#if DEBUG
+        startup = Startup(start: started, position: position)
+#endif
         let request = requestID
         attempts = attempt
         wantsPlayback = true
@@ -772,12 +793,12 @@ final class SonoraPlayer: ObservableObject {
             isBuffering = false
             guard player.status != .failed else { retirePlayer(); return }
             if isStream { item.preferredForwardBufferDuration = 6 }
-            player.automaticallyWaitsToMinimizeStalling = !isStream
+            player.automaticallyWaitsToMinimizeStalling = false
             observe(item)
             player.replaceCurrentItem(with: item)
             if position > 0 { seek(position) }
 #if DEBUG
-            loggedProgress = false
+            if let elapsed = startup?.elapsed { startup?.prepared = elapsed }
             if isStream { Self.log.notice("TrackfoldPlayback stream") }
             else { Self.log.notice("TrackfoldPlayback downloaded file") }
 #endif
@@ -807,9 +828,12 @@ final class SonoraPlayer: ObservableObject {
         }
         guard wantsPlayback, !isInterrupted else { return }
 #if DEBUG
-        if !loggedProgress, seconds > 0.5, player.timeControlStatus == .playing {
-            loggedProgress = true
-            Self.log.notice("TrackfoldPlayback clock advanced")
+        if let timing = startup, seconds > timing.position, player.timeControlStatus == .playing {
+            startup = nil
+            let kind = isStream ? "stream" : "file"
+            let message = "TrackfoldPlayback startup \(kind) prepared=\(timing.prepared) activated=\(timing.activated)"
+                + " play=\(timing.play) advancing=\(timing.elapsed) ms"
+            Self.log.notice("\(message, privacy: .public)")
         }
 #endif
         guard isStream else { return }
@@ -997,9 +1021,15 @@ final class SonoraPlayer: ObservableObject {
     private func startPlayback() {
         do {
             try source.activatePlayback()
+#if DEBUG
+            if let elapsed = startup?.elapsed { startup?.activated = elapsed }
+#endif
             wantsPlayback = true
             errorMessage = nil
             player.play()
+#if DEBUG
+            if let elapsed = startup?.elapsed { startup?.play = elapsed }
+#endif
             if nowPlaying == nil, let output = source.systemPlayback {
                 nowPlaying = SonoraNowPlaying(model: self, player: player, output: output)
             }

@@ -385,6 +385,28 @@ struct SonoraTests {
         await model.disconnect()
     }
 
+    @Test func downloadedFLACStartsWithoutStallPredictionOrNetworkRequests() async throws {
+        let root = storage()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (model, source, engine, _) = try systemFixture(root: root)
+        let bytes = try testRecording(seconds: 6)
+        source.recording = bytes
+        source.tracks = try edition(size: bytes.count)
+        let track = source.tracks[0]
+        await model.refresh()
+        await model.download([track])
+        source.offline = true
+        engine.automaticallyWaitsToMinimizeStalling = true
+        await model.play([track], at: 0)
+        let item = try #require(engine.currentItem)
+        #expect((item.asset as? AVURLAsset)?.url == model.localFile(track))
+        #expect(!engine.automaticallyWaitsToMinimizeStalling)
+        #expect(!model.isBuffering)
+        #expect(engine.rate == 1)
+        #expect(source.requests == ["library"])
+        await model.disconnect()
+    }
+
     @Test func downloadedFLACResumesOnAFreshPlayerAfterMediaServiceFailureWithoutS3() async throws {
         let root = storage()
         defer { try? FileManager.default.removeItem(at: root) }

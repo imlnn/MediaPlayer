@@ -221,6 +221,33 @@ final class DownloadTests: XCTestCase {
     }
   }
 
+  @MainActor func testFLACReadsContinueWhileThePlayerIsBusyOnTheMainThread() async throws {
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".flac")
+    defer { try? FileManager.default.removeItem(at: url) }
+    try writeFLAC(to: url)
+    let bytes = try Data(contentsOf: url)
+    let server = Ranges(bytes, change: false, seeking: true)
+    let client = SonoraClient(transport: server, store: TestSession())
+    let item = try await client.playerItem(for: testTrack(size: bytes.count))
+    let asset = try XCTUnwrap(item.asset as? AVURLAsset)
+    XCTAssertFalse(asset.resourceLoader.delegateQueue === DispatchQueue.main)
+
+    // Simulate Core Media waiting synchronously in a main-thread player call.
+    // Always release the thread on timeout so the test cannot deadlock.
+    let finished = DispatchSemaphore(value: 0)
+    let reader = Task.detached {
+      defer { finished.signal() }
+      return try await asset.load(.duration)
+    }
+    func waitOnPlayerThread() -> DispatchTimeoutResult { finished.wait(timeout: .now() + 4) }
+    let completed = waitOnPlayerThread()
+    XCTAssertEqual(completed, .success, "A FLAC read was waiting for the UI thread")
+    let duration = try await reader.value
+    XCTAssertEqual(duration.seconds, 24, accuracy: 0.01)
+    let served = await server.served
+    XCTAssertGreaterThan(served, 0)
+  }
+
   @MainActor func testSeekingStreamMatchesDownloadedFLAC() async throws {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
