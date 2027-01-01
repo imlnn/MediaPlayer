@@ -385,6 +385,136 @@ struct SonoraTests {
         await model.disconnect()
     }
 
+    @Test(arguments: [true, false])
+    func downloadedStartDefersPreciseItemUntilFirstSeek(paused: Bool) async throws {
+        let root = storage()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (model, source, player, system) = try systemFixture(root: root)
+        let bytes = try testRecording(seconds: 8)
+        source.recording = bytes
+        source.tracks = try edition(size: bytes.count)
+        let track = source.tracks[0]
+        await model.refresh()
+        await model.download([track])
+        source.offline = true
+        await model.play([track, track], at: 1)
+        let initial = try #require(player.currentItem)
+        let send = try #require(system.handler)
+        let file = try #require(model.localFile(track))
+        #expect((initial.asset as? AVURLAsset)?.url == file)
+        if paused { await send(.pause) }
+        model.seek(0)
+        #expect(player.currentItem === initial)
+        await send(.seek(3.5))
+        let precise = try #require(player.currentItem)
+        #expect(precise !== initial)
+        #expect((precise.asset as? AVURLAsset)?.url == file)
+        #expect(player.rate == (paused ? 0 : 1))
+        #expect(model.playbackTime.value == 3.5)
+        model.seek(1.25)
+        #expect(player.currentItem === precise)
+        #expect(player.seeks.withLock { $0 } == [0, 3.5, 1.25])
+        #expect(try await precise.asset.load(.providesPreciseDurationAndTiming))
+        await model.finished(initial)
+        #expect(player.currentItem === precise)
+        #expect(model.queue?.current.id == 1)
+        #expect(system.starts == 1)
+        #expect(source.audioActivations == 1)
+        #expect(source.requests == ["library"])
+        await model.disconnect()
+        await send(.seek(2))
+        #expect(player.currentItem == nil)
+        #expect(system.handler == nil)
+    }
+
+    @Test(arguments: [true, false])
+    func downloadedSeekCannotReopenARemovedOrReplacedFile(replace: Bool) async throws {
+        let root = storage()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (model, source, player, system) = try systemFixture(root: root)
+        let bytes = try testRecording(seconds: 6)
+        source.recording = bytes
+        source.tracks = try edition(size: bytes.count)
+        let track = source.tracks[0]
+        await model.refresh()
+        await model.download([track])
+        await model.play([track], at: 0)
+        let file = try #require(model.localFile(track))
+        if replace { try bytes.write(to: file, options: .atomic) }
+        else { try FileManager.default.removeItem(at: file) }
+        model.seek(2)
+        #expect(player.currentItem == nil)
+        #expect(player.seeks.withLock { $0 }.isEmpty)
+        #expect(model.errorMessage != nil)
+        #expect(system.handler == nil)
+        #expect(source.requests == ["library"])
+        await model.disconnect()
+    }
+
+    @Test func downloadedSeekKeepsTheRealDecoderPausedThenAdvancesFromTheNewPosition() async throws {
+        let root = storage()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (model, source, player) = try fixture(root: root)
+        let bytes = try testRecording(seconds: 8)
+        source.recording = bytes
+        source.tracks = try edition(size: bytes.count)
+        let track = source.tracks[0]
+        await model.refresh()
+        await model.download([track])
+        await model.play([track], at: 0)
+        try await waitForCondition { player.currentTime().seconds > 0 }
+        let initial = try #require(player.currentItem)
+        model.toggle()
+        model.seek(4.5)
+        let next = try #require(player.currentItem)
+        #expect(initial !== next)
+        try await waitForCondition { abs(player.currentTime().seconds - 4.5) < 0.02 }
+        #expect(player.rate == 0)
+        model.toggle()
+        try await waitForCondition { player.currentTime().seconds > 4.6 }
+        model.seek(1.25)
+        #expect(player.currentItem === next)
+        try await waitForCondition { (1.25..<3).contains(player.currentTime().seconds) }
+        #expect(source.requests == ["library"])
+        await model.disconnect()
+    }
+
+    @Test(arguments: ["valid", "unknown", "badBlock", "zeroRate"])
+    func downloadedStartUsesTheExactFLACEndOrFallsBackToPreciseTiming(header: String) async throws {
+        let root = storage()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (model, source, player, _) = try systemFixture(root: root)
+        var bytes = try testRecording(seconds: 6)
+        switch header {
+        case "unknown":
+            bytes[21] &= 0xf0
+            bytes.replaceSubrange(22..<26, with: [0, 0, 0, 0])
+        case "zeroRate":
+            bytes[18] = 0
+            bytes[19] = 0
+            bytes[20] &= 0x0f
+        case "badBlock": bytes[7] = 33
+        default: break
+        }
+        source.recording = bytes
+        source.tracks = try edition(size: bytes.count)
+        let track = source.tracks[0]
+        await model.refresh()
+        await model.download([track])
+        await model.play([track], at: 0)
+        let item = try #require(player.currentItem)
+        if header == "valid" {
+            #expect(item.forwardPlaybackEndTime == CMTime(value: 288_000, timescale: 48_000))
+            #expect(model.duration == 6)
+        } else {
+            #expect(!item.forwardPlaybackEndTime.isValid)
+            model.seek(2)
+            #expect(player.currentItem === item)
+        }
+        #expect(source.requests == ["library"])
+        await model.disconnect()
+    }
+
     @Test func downloadedFLACStartsWithoutStallPredictionOrNetworkRequests() async throws {
         let root = storage()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -439,6 +569,9 @@ struct SonoraTests {
         let fresh = try #require(output.lastPlayer)
         #expect(fresh !== engine)
         #expect((fresh.currentItem?.asset as? AVURLAsset)?.url == file)
+        let restored = try #require(fresh.currentItem)
+        let exact = try await restored.asset.load(.providesPreciseDurationAndTiming)
+        #expect(exact)
         for _ in 0..<150 where !(fresh.currentTime().seconds > 2.4) { try await Task.sleep(for: .milliseconds(20)) }
         #expect(fresh.currentTime().seconds > 2.4)
         #expect(try Data(contentsOf: file) == bytes)
@@ -2065,9 +2198,14 @@ struct SonoraTests {
         disconnected.active = false
         disconnected.denyAudio = true
         await offline.play([track], at: 0)
+        let start = try #require(player.currentItem)
+        #expect(start.forwardPlaybackEndTime == CMTime(value: 48_000, timescale: 48_000))
+        #expect(offline.duration == 1)
+        offline.seek(0.5)
         let item = try #require(player.currentItem)
         let precise = try await item.asset.load(.providesPreciseDurationAndTiming)
         #expect(precise)
+        #expect((item.asset as? AVURLAsset)?.url == offline.localFile(track))
         #expect(disconnected.requests.isEmpty)
         offline.leave()
     }

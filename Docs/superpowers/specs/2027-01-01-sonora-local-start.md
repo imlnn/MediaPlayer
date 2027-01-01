@@ -1,0 +1,11 @@
+# Starting a downloaded FLAC
+
+A listener reported a delay after choosing Play on a downloaded recording. In a muted macOS AVPlayer experiment the media clock took roughly a second to start on a long local recording with precise timing enabled. With default timing the same file started in about 0.15 seconds on subsequent runs. Requesting exact PCM from default timing at a nonzero offset produced wrong samples on both an indexed and an unindexed variable bitrate FLAC. The first second matched in both. The experiment measures media time, not the physical iPhone speaker.
+
+Start a local file at zero by opening the validated original for sequential playback. Do not fetch a stream or wait for an index of the entire track. Use the existing precise SonoraKit item before the first seek to a nonzero position. Reuse it for further seeks. Starting from a saved position must use the precise path immediately. Keep streaming and the public SDK contract unchanged.
+
+Swapping items must preserve the player, queue occurrence, output, playback intent, command binding and offline access. Preserve pause, including when seeking through system controls. Ignore late events from a replaced item. A stale or missing local file must never start a replacement stream or another version as part of a seek. Remove pending file references on stop, reset, change of source or account. An explicit replay can still follow the normal source selection rules.
+
+Verify a real FLAC in both directions, a paused and a playing seek, consecutive seeks, reset recovery, repeated queue entries, late notifications, removal and sign-out. Verify the SDK precision regression and the scoped Mac and iPhone playback suites. Use clock measurements for comparison, with no machine-specific time threshold in CI.
+
+A sequential decoder may round its reported length up to a whole compression block. On a three minute sample this exposed 2,560 extra frames after all the original PCM. Bound playback and the UI to the precise end from the FLAC STREAMINFO sample count and rate (RFC 9639, section 8.2). Read only the fixed header. When the metadata is missing, has no sample count, or cannot safely identify the file, use the existing precise reader. Reject file replacement between the initial start and a seek even for an equal byte count.

@@ -11,6 +11,36 @@ import SonoraKit
 typealias SonoraTrack = SonoraKit.Track
 typealias SonoraFailure = SonoraKit.SonoraError
 
+// AVFoundation can scan the recording before the first sample when precise
+// timing is requested. Sequential playback only needs the exact last frame.
+private struct SequentialFLAC: Equatable {
+    let url: URL
+    let end: CMTime
+    private let fileNumber: UInt64
+    private let modified: Date
+
+    init?(_ file: URL) {
+        guard file.isFileURL,
+              let info = try? FileManager.default.attributesOfItem(atPath: file.path),
+              let number = info[.systemFileNumber] as? NSNumber,
+              let date = info[.modificationDate] as? Date,
+              let handle = try? FileHandle(forReadingFrom: file) else { return nil }
+        defer { try? handle.close() }
+        // RFC 9639 §8.2. STREAMINFO is the first block and has 34 bytes.
+        guard let header = try? handle.read(upToCount: 42), header.count == 42,
+              header.prefix(4).elementsEqual("fLaC".utf8), header[4] & 0x7f == 0,
+              header[5...7].elementsEqual([0, 0, 34]) else { return nil }
+        let packed = header[18..<26].reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
+        let rate = Int32(packed >> 44)
+        let samples = Int64(packed & ((1 << 36) - 1))
+        guard rate > 0, samples > 0 else { return nil }
+        url = file
+        fileNumber = number.uint64Value
+        modified = date
+        end = CMTime(value: samples, timescale: rate)
+    }
+}
+
 @MainActor
 protocol SonoraSource {
     var systemPlayback: (any SonoraSystemPlayback)? { get }
@@ -129,6 +159,7 @@ final class SonoraPlayer: ObservableObject {
     private var player: AVPlayer
     private var engineObservations = Set<AnyCancellable>()
     private var isStream = false
+    private var sequentialFile: SequentialFLAC?
     private var wantsPlayback = false
     private var retry: Task<Void, Never>?
     private var attempts = 0
@@ -377,6 +408,7 @@ final class SonoraPlayer: ObservableObject {
     }
 
     var duration: TimeInterval? {
+        if let sequentialFile { return sequentialFile.end.seconds }
         if let value = player.currentItem?.duration.seconds, value.isFinite && value > 0 { return value }
         guard let seconds = current?.seconds, seconds > 0 else { return nil }
         return Double(seconds)
@@ -735,6 +767,7 @@ final class SonoraPlayer: ObservableObject {
         releaseSystemControls()
         cancelPlaybackIntent()
         requestID = UUID()
+        sequentialFile = nil
         preparation?.cancel()
         preparation = nil
         isPreparing = false
@@ -777,8 +810,14 @@ final class SonoraPlayer: ObservableObject {
         errorMessage = nil
         let file = localFile(current)
         isStream = file == nil
+        let sequential = position == 0 ? file.flatMap(SequentialFLAC.init) : nil
         let task = Task {
             try Task.checkCancellation()
+            if let sequential {
+                let item = AVPlayerItem(url: sequential.url)
+                item.forwardPlaybackEndTime = sequential.end
+                return item
+            }
             if let file { return try SonoraClient.downloadedItem(at: file) }
             guard connected else { throw SonoraFailure.offline }
             try await checkLocalSession()
@@ -792,6 +831,7 @@ final class SonoraPlayer: ObservableObject {
             isPreparing = false
             isBuffering = false
             guard player.status != .failed else { retirePlayer(); return }
+            sequentialFile = sequential
             if isStream { item.preferredForwardBufferDuration = 6 }
             player.automaticallyWaitsToMinimizeStalling = false
             observe(item)
@@ -1061,8 +1101,27 @@ final class SonoraPlayer: ObservableObject {
     func seek(_ seconds: TimeInterval) {
         let position = PlaybackProgress.normalizedTime(seconds, duration: duration)
         let time = CMTime(seconds: position, preferredTimescale: 600)
+        var resume = false
+        if position > 0, let sequentialFile {
+            // An estimated offset can decode the wrong FLAC frame. Upgrade once,
+            // preserving the same player, control binding and queue occurrence.
+            guard let current, let file = localFile(current),
+                  SequentialFLAC(file) == sequentialFile,
+                  let precise = try? SonoraClient.downloadedItem(at: file) else {
+                stop(keeping: playbackTime.value)
+                errorMessage = "The saved FLAC changed. Select the track again."
+                return
+            }
+            resume = wantsPlayback && !isInterrupted && player.timeControlStatus != .paused
+            player.pause()
+            itemObservations.removeAll()
+            self.sequentialFile = nil
+            observe(precise)
+            player.replaceCurrentItem(with: precise)
+        }
         playbackTime.update(to: position)
         player.seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero)
+        if resume { player.play() }
         nowPlaying?.update(elapsed: position)
     }
 
