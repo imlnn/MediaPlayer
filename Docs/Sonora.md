@@ -12,6 +12,8 @@ Choose **Try Offline Demo** from the welcome screen or library toolbar when sign
 
 Quick Search displays the first 50 results and keeps the full matching selection available for playback. Hold or secondary-click a Sonora song for **Track Info**. During Sonora playback, **Play Next** and **Play Last** place a separate occurrence in the local queue. A track can appear more than once.
 
+In the expanded iPhone player or the Mac library player, open **Track actions** (•••) → **Playing Next**. The number beside each upcoming song tells you which copy you’re choosing. Select a row to start that song on this device. Drag a row to change the order or choose **Remove from Queue** from its context menu. On iPhone you can also tap **Edit** or swipe to remove a row. Editing keeps the current song and playback position. It leaves downloads and the Raspberry Pi queue untouched.
+
 ## Raspberry Pi
 
 The account menu offers **Raspberry Pi** only when the server explicitly grants `can_control_pi` for the current session. A listener can stream and download independently. The demo identifies its simulated device as **Demo Pi**.

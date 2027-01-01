@@ -240,11 +240,13 @@ private struct SonoraTransportButton: ButtonStyle {
 private struct SonoraTrackActions: View {
     @ObservedObject var model: SonoraPlayer
     let track: SonoraTrack
+    @State private var showQueue = false
     @State private var details: SonoraTrack?
     @State private var proposal: PiSelection?
 
     var body: some View {
         Menu {
+            Button("Playing Next", systemImage: "list.bullet") { showQueue = true }
             Button("Track Info", systemImage: "info.circle") { details = track }
             if let remote = model.pi {
                 Button(remote.demo ? "Play on Demo Pi…" : "Play on Raspberry Pi…", systemImage: "hifispeaker") {
@@ -270,6 +272,8 @@ private struct SonoraTrackActions: View {
 #else
         .buttonStyle(.plain)
 #endif
+        .sheet(isPresented: $showQueue) { SonoraQueueView(model: model) }
+        .onChange(of: model.isSelected) { if !model.isSelected { showQueue = false } }
         .sheet(item: $details) { SonoraTrackInfo(item: $0, model: model) }
         .sheet(item: $proposal) { selection in
             if let remote = model.pi {

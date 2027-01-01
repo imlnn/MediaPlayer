@@ -231,6 +231,108 @@ struct SonoraTests {
         return (model, source, engine)
     }
 
+    @Test func editingUpcomingDuplicatesKeepsThePausedItemAndSystemQueue() async throws {
+        let (model, source, engine, system) = try systemFixture()
+        await model.refresh()
+        await model.play(source.tracks, at: 1)
+        let current = try #require(engine.currentItem)
+        model.toggle()
+        let song = source.tracks[1]
+        model.enqueue(song, at: .next)
+        model.enqueue(song, at: .last)
+        #expect(model.queue?.entries.map(\.id) == [0, 1, 3, 2, 4])
+        let first = model.queueRevision
+        model.moveUpcoming(from: [2], to: 0, revision: first)
+        #expect(model.queue?.entries.map(\.id) == [0, 1, 4, 3, 2])
+        model.removeUpcoming(ids: [4], revision: first)
+        #expect(model.queue?.upcoming.map(\.id) == [4, 3, 2])
+        model.removeUpcoming(ids: [0, 1, 3, 2], revision: model.queueRevision)
+        #expect(model.queue?.entries.map(\.id) == [0, 1, 4])
+        #expect(system.info[MPNowPlayingInfoPropertyPlaybackQueueCount] as? Int == 3)
+        #expect(system.canAdvance)
+        model.removeUpcoming(ids: [4], revision: model.queueRevision)
+        #expect(!system.canAdvance)
+        #expect(model.queue?.current.id == 1)
+        #expect(engine.currentItem === current)
+        #expect(engine.rate == 0)
+        #expect(source.audioActivations == 1)
+        #expect(source.requests == ["library", song.id])
+        #expect(model.pi == nil)
+    }
+
+    @Test func jumpToDuplicateCommitsOnceAndIgnoresEventsFromPreviousRows() async throws {
+        let (model, source, engine, system) = try systemFixture()
+        await model.refresh()
+        let song = source.tracks[0]
+        await model.play([song, song, song, song], at: 0)
+        let previous = try #require(engine.currentItem)
+        let revision = model.queueRevision
+        await model.playUpcoming(id: 2, revision: revision)
+        await model.playUpcoming(id: 3, revision: revision)
+        await model.finished(previous)
+        #expect(model.queue?.current.id == 2)
+        #expect(model.queue?.upcoming.map(\.id) == [3])
+        #expect(engine.currentItem !== previous)
+        #expect(engine.rate == 1)
+        #expect(source.requests == ["library", song.id, song.id])
+        #expect(system.info[MPNowPlayingInfoPropertyPlaybackQueueIndex] as? Int == 2)
+        await model.playUpcoming(id: 0, revision: model.queueRevision)
+        await model.playUpcoming(id: 2, revision: model.queueRevision)
+        #expect(source.requests.count == 3)
+    }
+
+    @Test(arguments: ["advance", "edit", "refresh", "shuffle", "replace", "leave", "account"])
+    func olderQueueActionsCannotChangeTheActivePlayer(change: String) async throws {
+        let (model, source, engine) = try fixture()
+        await model.refresh()
+        let tracks = source.tracks + source.tracks
+        await model.play(tracks, at: 0)
+        let revision = model.queueRevision
+        switch change {
+        case "advance": await model.finished(try #require(engine.currentItem))
+        case "edit": model.enqueue(tracks[0], at: .last)
+        case "refresh": await model.refresh()
+        case "shuffle": model.setMode(PlaybackMode(shuffle: true))
+        case "replace": await model.play(tracks, at: 0)
+        case "leave":
+            model.leave()
+            model.isSelected = true
+        default:
+            await model.disconnect()
+            source.active = true
+            await model.refresh()
+            model.isSelected = true
+            await model.play(tracks, at: 0)
+        }
+        let current = try #require(engine.currentItem)
+        let entries = try #require(model.queue).entries
+        let upcoming = try #require(model.queue).upcoming
+        let requests = source.requests
+        model.moveUpcoming(from: [0], to: 2, revision: revision)
+        model.removeUpcoming(ids: [3], revision: revision)
+        await model.playUpcoming(id: 4, revision: revision)
+        #expect(model.queue?.entries == entries)
+        #expect(model.queue?.upcoming == upcoming)
+        #expect(engine.currentItem === current)
+        #expect(source.requests == requests)
+    }
+
+    @Test func queueJumpUsesTheUsualAudioFailureAndRetryPath() async throws {
+        let (model, source, engine, _) = try systemFixture()
+        await model.refresh()
+        await model.play(source.tracks, at: 0)
+        source.denyAudio = true
+        await model.playUpcoming(id: 2, revision: model.queueRevision)
+        #expect(model.current?.id == "t-3")
+        #expect(engine.rate == 0)
+        #expect(model.errorMessage?.contains("Play to retry") == true)
+        source.denyAudio = false
+        model.toggle()
+        #expect(engine.rate == 1)
+        #expect(model.errorMessage == nil)
+        #expect(source.requests == ["library", "t-1", "t-3"])
+    }
+
     @Test func localQueueKeepsDuplicatesAndIgnoresActionsAfterExit() async throws {
         let (library, _, engine) = try fixture()
         await library.refresh()

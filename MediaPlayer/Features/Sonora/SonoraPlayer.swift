@@ -69,7 +69,12 @@ final class SonoraPlayer: ObservableObject {
     @Published private(set) var isPreparing = false
     @Published private(set) var isPlaying = false
     @Published private(set) var errorMessage: String?
-    @Published private(set) var queue: PlaybackQueue<SonoraTrack>?
+    // Row IDs are local to a queue. Retire gestures for the previous ordering
+    // before preparing audio, even when the new row has the same song ID.
+    @Published private(set) var queue: PlaybackQueue<SonoraTrack>? {
+        didSet { queueRevision = UUID() }
+    }
+    private(set) var queueRevision = UUID()
     @Published var query = ""
     let playbackTime = PlaybackTimeState()
     var current: SonoraTrack? { queue?.current.track }
@@ -610,6 +615,7 @@ final class SonoraPlayer: ObservableObject {
     }
 
     func leave() {
+        queueRevision = UUID()
         // Preserve the position of a loaded item but invalidate any pending start.
         if isPreparing {
             stop()
@@ -715,6 +721,24 @@ final class SonoraPlayer: ObservableObject {
         guard isSelected, queue != nil, let available = onlineTracks[track.id] ?? saved[track.id],
               available.size == track.size else { return }
         queue?.enqueue([available], at: placement)
+        nowPlaying?.update()
+    }
+
+    func playUpcoming(id: Int, revision: UUID) async {
+        guard isSelected, hasLibrary, revision == queueRevision,
+              let index = queue?.upcoming.firstIndex(where: { $0.id == id }) else { return }
+        queue?.select(index)
+        await prepareCurrent()
+    }
+
+    func moveUpcoming(from offsets: IndexSet, to destination: Int, revision: UUID) {
+        guard isSelected, hasLibrary, revision == queueRevision else { return }
+        queue?.move(from: offsets, to: destination)
+    }
+
+    func removeUpcoming(ids: Set<Int>, revision: UUID) {
+        guard isSelected, hasLibrary, revision == queueRevision else { return }
+        queue?.remove(ids: ids)
         nowPlaying?.update()
     }
 

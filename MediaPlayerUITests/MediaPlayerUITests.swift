@@ -128,6 +128,53 @@ final class MediaPlayerUITests: XCTestCase {
     }
 
     @MainActor
+    func testSonoraPlayingNextHandlesDuplicateTracks() {
+        let app = XCUIApplication()
+        XCUIDevice.shared.orientation = .portrait
+        app.launch()
+        func tap(_ title: String) {
+            let button = app.buttons[title].firstMatch
+            XCTAssertTrue(button.waitForExistence(timeout: 6), title)
+            button.tap()
+        }
+        for title in ["Try Offline Demo", "Soundcheck", "Play Album", "Pause"] { tap(title) }
+        let song = app.buttons.matching(NSPredicate(format: "label CONTAINS 'Tide'")).firstMatch
+        for action in ["Play Next", "Play Last"] {
+            XCTAssertTrue(song.waitForExistence(timeout: 5))
+            song.press(forDuration: 0.8)
+            tap(action)
+        }
+        tap("Open player")
+        tap("Track actions")
+        tap("Playing Next")
+        XCTAssertTrue(app.staticTexts["1 of 3"].waitForExistence(timeout: 5))
+        let second = app.buttons["2. Tide, Sonora"].firstMatch
+        let last = app.buttons["3. Tide, Sonora"].firstMatch
+        XCTAssertTrue(second.isHittable && last.isHittable)
+        XCTAssertGreaterThanOrEqual(second.frame.height, 44)
+        capture("local-queue")
+        tap("Done")
+        let player = app.scrollViews.containing(.button, identifier: "Close player").firstMatch
+        XCTAssertTrue(player.buttons["Play"].firstMatch.waitForExistence(timeout: 5))
+        tap("Track actions")
+        tap("Playing Next")
+        // Edit on pause so even a short song cannot advance underneath the gesture.
+        last.swipeLeft()
+        // A partial swipe exposes Delete. A full swipe already removed the row.
+        let delete = app.buttons["Delete"].firstMatch
+        if delete.waitForExistence(timeout: 2) { delete.tap() }
+        XCTAssertTrue(app.staticTexts["1 of 2"].waitForExistence(timeout: 5))
+        XCTAssertFalse(last.exists)
+        tap("2. Tide, Sonora")
+        XCTAssertTrue(app.staticTexts["2 of 2"].waitForExistence(timeout: 5))
+        XCTAssertFalse(second.exists)
+        XCTAssertTrue(app.staticTexts["The queue ends after the current track."].exists)
+        capture("local-queue-end")
+        tap("Done")
+        XCTAssertTrue(player.buttons["Pause"].firstMatch.waitForExistence(timeout: 5))
+    }
+
+    @MainActor
     func testSonoraLargeTextPlaybackControls() {
         let app = XCUIApplication()
         app.launchArguments += ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"]
