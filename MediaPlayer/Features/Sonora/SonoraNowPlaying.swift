@@ -58,9 +58,9 @@ final class SonoraNowPlaying {
         guard let model, model.isSelected, player.currentItem != nil else { return }
         switch command {
         case .play:
-            if player.timeControlStatus == .paused { model.toggle() }
+            if !model.showsPause, player.timeControlStatus == .paused { model.toggle() }
         case .pause:
-            if player.timeControlStatus != .paused { model.toggle() }
+            if model.showsPause || player.timeControlStatus != .paused { model.toggle() }
         case .toggle:
             model.toggle()
         case .previous:

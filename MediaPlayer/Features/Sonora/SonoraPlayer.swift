@@ -3,6 +3,9 @@ import AuthenticationServices
 import Foundation
 import AVFoundation
 import Combine
+#if DEBUG
+import OSLog
+#endif
 import SonoraKit
 
 typealias SonoraTrack = SonoraKit.Track
@@ -60,6 +63,25 @@ private final class LiveSonoraSource: SonoraSource {
     func logout() async throws { try await client.logout() }
 }
 
+// Only audio contiguous with the playhead can keep a stream playing.
+// Loading the end of a FLAC for metadata can leave a gap in the middle.
+private struct SonoraBuffer {
+    let remaining: TimeInterval
+    let reachesEnd: Bool
+
+    init?(_ ranges: [NSValue], at position: TimeInterval, duration: TimeInterval?) {
+        guard !ranges.isEmpty else { return nil }
+        var end = position
+        for range in ranges.map(\.timeRangeValue).sorted(by: { $0.start < $1.start }) {
+            guard range.start.isNumeric, range.end.isNumeric else { continue }
+            if range.start.seconds > end + 0.01 { break }
+            end = max(end, range.end.seconds)
+        }
+        remaining = end - position
+        reachesEnd = duration.map { end + 0.01 >= $0 } ?? false
+    }
+}
+
 @MainActor
 final class SonoraPlayer: ObservableObject {
     @Published var isSelected = false
@@ -104,7 +126,21 @@ final class SonoraPlayer: ObservableObject {
         pi = nil
     }
 
-    private let player: AVPlayer
+    private var player: AVPlayer
+    private var engineObservations = Set<AnyCancellable>()
+    private var isStream = false
+    private var wantsPlayback = false
+    private var retry: Task<Void, Never>?
+    private var attempts = 0
+    private var waitingSince: ContinuousClock.Instant?
+    @Published private(set) var isBuffering = false
+    @Published private(set) var isInterrupted = false
+    var showsPause: Bool { isPlaying || isPreparing || isBuffering || isInterrupted }
+
+#if DEBUG
+    private static let log = Logger(subsystem: "Trackfold", category: "Playback")
+    private var loggedProgress = false
+#endif
     private var nowPlaying: SonoraNowPlaying?
     private(set) var catalog: [SonoraTrack] = []
     private var artwork = SonoraArtworkCache()
@@ -244,19 +280,88 @@ final class SonoraPlayer: ObservableObject {
         self.player = player
         saved = store?.restore() ?? [:]
         loadSavedTracks()
-        player.publisher(for: \.timeControlStatus)
+        bindPlayer()
+        Timer.publish(every: 0.25, on: .main, in: .common).autoconnect()
+            .sink { [weak self] _ in self?.samplePlayback() }
+            .store(in: &observations)
+    }
+
+    private func bindPlayer() {
+        let engine = player
+        engine.publisher(for: \.timeControlStatus)
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] status in
-                self?.isPlaying = status != .paused
-                self?.nowPlaying?.update()
+            .sink { [weak self, weak engine] _ in
+                guard let self, let engine, player === engine else { return }
+                isPlaying = engine.timeControlStatus != .paused
+                nowPlaying?.update()
             }
-            .store(in: &observations)
-        Timer.publish(every: 0.4, on: .main, in: .common).autoconnect()
-            .sink { [weak self] _ in
-                guard let self, player.currentItem != nil else { return }
-                playbackTime.update(to: PlaybackProgress.normalizedTime(player.currentTime().seconds, duration: duration))
+            .store(in: &engineObservations)
+        engine.publisher(for: \.status)
+            .filter { $0 == .failed }
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self, weak engine] _ in
+                guard let self, let engine, player === engine else { return }
+                retirePlayer()
             }
-            .store(in: &observations)
+            .store(in: &engineObservations)
+#if os(iOS)
+        NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self, weak engine] notification in
+                guard let self, let engine, player === engine, isSelected, wantsPlayback,
+                      let raw = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+                      let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
+                if type == .began {
+                    if isPreparing {
+                        stop(keeping: playbackTime.value)
+                        wantsPlayback = true
+                    }
+                    isInterrupted = true
+                    engine.pause()
+                    nowPlaying?.update()
+                } else if type == .ended, isInterrupted {
+                    isInterrupted = false
+                    let flags = notification.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+                    guard AVAudioSession.InterruptionOptions(rawValue: flags).contains(.shouldResume) else {
+                        cancelPlaybackIntent()
+                        return
+                    }
+                    if engine.currentItem == nil {
+                        toggle()
+                    } else if !isBuffering {
+                        startPlayback()
+                    }
+                }
+            }
+            .store(in: &engineObservations)
+        NotificationCenter.default.publisher(for: AVAudioSession.mediaServicesWereResetNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self, weak engine] _ in
+                guard let self, let engine, player === engine else { return }
+                retirePlayer()
+            }
+            .store(in: &engineObservations)
+#endif
+    }
+
+    // A failed AVPlayer cannot accept another item. A media service reset also
+    // invalidates its audio session. Only an explicit play action starts again.
+    private func retirePlayer() {
+        let position = playbackTime.value
+        let previous = player
+        engineObservations.removeAll()
+        stop()
+        player = AVPlayer()
+        player.isMuted = previous.isMuted
+        player.volume = previous.volume
+        bindPlayer()
+        playbackTime.update(to: position)
+        if isSelected, current != nil {
+            errorMessage = "Audio was interrupted. Tap Play to continue."
+        }
+#if DEBUG
+        Self.log.notice("TrackfoldPlayback retired player")
+#endif
     }
 
     var duration: TimeInterval? {
@@ -602,58 +707,178 @@ final class SonoraPlayer: ObservableObject {
         nowPlaying = nil
     }
 
-    private func stop() {
+    private func cancelPlaybackIntent() {
+        wantsPlayback = false
+        waitingSince = nil
+        isBuffering = false
+        isInterrupted = false
+        retry?.cancel()
+        retry = nil
+    }
+
+    private func stop(keeping position: TimeInterval = 0) {
         releaseSystemControls()
+        cancelPlaybackIntent()
         requestID = UUID()
         preparation?.cancel()
         preparation = nil
         isPreparing = false
+        isPlaying = false
         itemObservations.removeAll()
-        player.pause()
-        player.replaceCurrentItem(with: nil)
-        playbackTime.update(to: 0)
+        if player.status != .failed {
+            player.pause()
+            player.replaceCurrentItem(with: nil)
+        }
+        playbackTime.update(to: position)
     }
 
     func leave() {
         queueRevision = UUID()
-        // Preserve the position of a loaded item but invalidate any pending start.
         if isPreparing {
-            stop()
+            stop(keeping: playbackTime.value)
         } else {
+            cancelPlaybackIntent()
             releaseSystemControls()
             player.pause()
         }
         isSelected = false
     }
 
-    private func prepareCurrent() async {
+    private func prepareCurrent(at position: TimeInterval = 0, attempt: Int = 0) async {
         guard isSelected, hasLibrary, let current else { return }
-        stop()
+        if player.status == .failed { retirePlayer() }
+        stop(keeping: position)
         let request = requestID
+        attempts = attempt
+        wantsPlayback = true
         isPreparing = true
+        isBuffering = attempt > 0
         errorMessage = nil
+        let file = localFile(current)
+        isStream = file == nil
         let task = Task {
-            if let file = localFile(current) { return try SonoraClient.downloadedItem(at: file) }
+            try Task.checkCancellation()
+            if let file { return try SonoraClient.downloadedItem(at: file) }
             guard connected else { throw SonoraFailure.offline }
             try await checkLocalSession()
             return try await source.prepare(current)
         }
         preparation = task
-        defer {
-            if request == requestID {
-                preparation = nil
-                isPreparing = false
-            }
-        }
         do {
             let item = try await task.value
             guard request == requestID else { return }
+            preparation = nil
+            isPreparing = false
+            isBuffering = false
+            guard player.status != .failed else { retirePlayer(); return }
+            if isStream { item.preferredForwardBufferDuration = 6 }
+            player.automaticallyWaitsToMinimizeStalling = !isStream
             observe(item)
             player.replaceCurrentItem(with: item)
+            if position > 0 { seek(position) }
+#if DEBUG
+            loggedProgress = false
+            if isStream { Self.log.notice("TrackfoldPlayback stream") }
+            else { Self.log.notice("TrackfoldPlayback downloaded file") }
+#endif
             startPlayback()
         } catch {
-            if request == requestID { report(error) }
+            guard request == requestID else { return }
+            preparation = nil
+            isPreparing = false
+            isBuffering = false
+            if isStream, connected, Self.transient(error) {
+                reconnect()
+            } else {
+                cancelPlaybackIntent()
+                report(error)
+            }
         }
+    }
+
+    private func samplePlayback() {
+        guard isSelected, !isPreparing, player.status != .failed,
+              let item = player.currentItem, item.status != .failed else { return }
+        let seconds = player.currentTime().seconds
+        guard seconds.isFinite, seconds >= 0 else { return }
+        // A newly installed item can still report zero before its first seek completes.
+        if seconds > 0 || playbackTime.value == 0 {
+            playbackTime.update(to: PlaybackProgress.normalizedTime(seconds, duration: duration))
+        }
+        guard wantsPlayback, !isInterrupted else { return }
+#if DEBUG
+        if !loggedProgress, seconds > 0.5, player.timeControlStatus == .playing {
+            loggedProgress = true
+            Self.log.notice("TrackfoldPlayback clock advanced")
+        }
+#endif
+        guard isStream else { return }
+        let buffer = SonoraBuffer(item.loadedTimeRanges, at: seconds, duration: duration)
+        if let waitingSince {
+            if let buffer, buffer.reachesEnd || buffer.remaining >= 4 {
+                resumeStream()
+            } else if buffer == nil, item.isPlaybackLikelyToKeepUp {
+                resumeStream()
+            } else if waitingSince.duration(to: .now) >= .seconds(12) {
+                reconnect()
+            }
+        } else if seconds > 0, let buffer, !buffer.reachesEnd, buffer.remaining <= 1,
+                  player.timeControlStatus != .paused {
+            holdStream()
+        }
+    }
+
+    private func holdStream() {
+        guard isStream, wantsPlayback, !isPreparing, !isInterrupted, waitingSince == nil else { return }
+        waitingSince = .now
+        isBuffering = true
+        player.pause()
+        nowPlaying?.update()
+    }
+
+    private func resumeStream() {
+        waitingSince = nil
+        isBuffering = false
+        player.play()
+        nowPlaying?.update()
+    }
+
+    private func reconnect() {
+        guard isSelected, wantsPlayback, !isInterrupted, retry == nil else { return }
+        // Keep the command binding live so Pause can cancel the backoff.
+        player.pause()
+        itemObservations.removeAll()
+        waitingSince = nil
+        isBuffering = true
+        isPreparing = true
+        nowPlaying?.update(elapsed: playbackTime.value)
+        let request = requestID
+        let delay = min(30, 0.6 * pow(2.0, Double(min(attempts, 6))))
+        retry = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+            guard let self, self.requestID == request, self.isSelected, self.wantsPlayback else { return }
+            self.retry = nil
+            await self.prepareCurrent(at: self.playbackTime.value, attempt: self.attempts + 1)
+        }
+    }
+
+    private static func transient(_ error: Error) -> Bool {
+        switch error as? SonoraFailure {
+        case .offline, .serviceUnavailable, .server(500...599): return true
+        case .some: return false
+        case nil: break
+        }
+        var cause: NSError? = error as NSError
+        for _ in 0..<6 {
+            guard let failure = cause else { break }
+            if failure.domain == NSURLErrorDomain {
+                let code = URLError.Code(rawValue: failure.code)
+                return [.networkConnectionLost, .notConnectedToInternet, .timedOut, .cannotFindHost,
+                        .cannotConnectToHost, .dnsLookupFailed, .dataNotAllowed].contains(code)
+            }
+            cause = failure.userInfo[NSUnderlyingErrorKey] as? NSError
+        }
+        return false
     }
 
     private func observe(_ item: AVPlayerItem) {
@@ -670,34 +895,56 @@ final class SonoraPlayer: ObservableObject {
         notifications.publisher(for: .AVPlayerItemDidPlayToEndTime, object: item)
             .sink { [weak self] _ in Task { @MainActor in await self?.finished(item) } }
             .store(in: &itemObservations)
-        let failed = item.publisher(for: \.status).filter { $0 == .failed }.map { _ in () }
-        let interrupted = notifications.publisher(for: .AVPlayerItemFailedToPlayToEndTime, object: item).map { _ in () }
+        notifications.publisher(for: .AVPlayerItemPlaybackStalled, object: item)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self, weak item] _ in
+                guard let self, let item, player.currentItem === item else { return }
+                holdStream()
+            }
+            .store(in: &itemObservations)
+        let failed = item.publisher(for: \.status).filter { $0 == .failed }
+            .map { [weak item] _ in item?.error }
+        let interrupted = notifications.publisher(for: .AVPlayerItemFailedToPlayToEndTime, object: item)
+            .map { $0.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error }
         failed.merge(with: interrupted).first()
-            .sink { [weak self] _ in
-                Task { @MainActor in
-                    guard let self, self.player.currentItem === item else { return }
-                    if (item.asset as? AVURLAsset)?.url.isFileURL == true {
-                        self.stop()
-                        self.errorMessage = "Couldn’t play the saved FLAC. Remove the download and try again."
-                    } else {
-                        do {
-                            try await self.checkLocalSession()
-                        } catch {
-                            guard self.player.currentItem === item else { return }
-                            self.report(error)
-                            return
-                        }
-                        guard self.player.currentItem === item else { return }
-                        self.stop()
-                        self.report(SonoraFailure.serviceUnavailable)
-                    }
-                }
+            .sink { [weak self] error in
+                Task { @MainActor in await self?.handleFailure(of: item, error: error ?? item.error) }
             }
             .store(in: &itemObservations)
     }
 
+    private func handleFailure(of item: AVPlayerItem, error: Error?) async {
+        guard player.currentItem === item else { return }
+        // AVErrorMediaServicesWereReset may arrive on the item before the player fails.
+        let failure = error as NSError?
+        if player.status == .failed || (failure?.domain == AVFoundationErrorDomain && failure?.code == -11819) {
+            retirePlayer()
+            return
+        }
+        let position = playbackTime.value
+        guard isStream else {
+            stop(keeping: position)
+            errorMessage = "Couldn’t play the saved FLAC. Tap Play to retry."
+            return
+        }
+        do {
+            try await checkLocalSession()
+        } catch {
+            guard player.currentItem === item else { return }
+            report(error)
+            return
+        }
+        guard player.currentItem === item else { return }
+        if wantsPlayback, let error, Self.transient(error) {
+            reconnect()
+        } else {
+            stop(keeping: position)
+            report(error ?? SonoraFailure.serviceUnavailable)
+        }
+    }
+
     func finished(_ item: AVPlayerItem) async {
-        guard isSelected, item === player.currentItem else { return }
+        guard isSelected, !isPreparing, item === player.currentItem else { return }
         if mode.repeatMode == .one { await prepareCurrent() }
         else { await step(1) }
     }
@@ -750,6 +997,7 @@ final class SonoraPlayer: ObservableObject {
     private func startPlayback() {
         do {
             try source.activatePlayback()
+            wantsPlayback = true
             errorMessage = nil
             player.play()
             if nowPlaying == nil, let output = source.systemPlayback {
@@ -757,6 +1005,7 @@ final class SonoraPlayer: ObservableObject {
             }
             nowPlaying?.update()
         } catch {
+            cancelPlaybackIntent()
             player.pause()
             errorMessage = "Couldn’t start audio. Check the output and tap Play to retry."
         }
@@ -764,20 +1013,25 @@ final class SonoraPlayer: ObservableObject {
 
     func toggle() {
         guard isSelected, hasLibrary else { return }
-        if isPreparing { stop() }
-        else if player.currentItem == nil {
-            let request = requestID
-            Task { if request == requestID { await prepareCurrent() } }
-        } else if player.timeControlStatus == .paused { startPlayback() }
-        else {
+        if player.status == .failed { retirePlayer() }
+        if isPreparing {
+            stop(keeping: playbackTime.value)
+        } else if isInterrupted || isBuffering || player.timeControlStatus != .paused {
+            cancelPlaybackIntent()
             player.pause()
             nowPlaying?.update()
+        } else if player.currentItem == nil {
+            let request = requestID
+            Task { if request == requestID { await prepareCurrent(at: playbackTime.value) } }
+        } else {
+            startPlayback()
         }
     }
 
     func seek(_ seconds: TimeInterval) {
         let position = PlaybackProgress.normalizedTime(seconds, duration: duration)
         let time = CMTime(seconds: position, preferredTimescale: 600)
+        playbackTime.update(to: position)
         player.seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero)
         nowPlaying?.update(elapsed: position)
     }

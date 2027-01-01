@@ -49,10 +49,12 @@ private final class SeekRecorder: AVPlayer, @unchecked Sendable {
 private final class TestSystemPlayback: SonoraSystemPlayback {
     var handler: SonoraCommandHandler?
     var info: [String: Any] = [:]
+    weak var lastPlayer: AVPlayer?
     var starts = 0
     var canAdvance = false
 
     func begin(player: AVPlayer, send: @escaping SonoraCommandHandler) {
+        lastPlayer = player
         starts += 1
         handler = send
     }
@@ -66,7 +68,44 @@ private final class TestSystemPlayback: SonoraSystemPlayback {
     }
 }
 
+private final class BufferedItem: AVPlayerItem, @unchecked Sendable {
+    private let ranges = Mutex<[(Double, Double)]>([])
+
+    override var loadedTimeRanges: [NSValue] {
+        ranges.withLock { pairs in
+            pairs.map { start, end in
+                NSValue(timeRange: CMTimeRange(start: CMTime(seconds: start, preferredTimescale: 600),
+                                                end: CMTime(seconds: end, preferredTimescale: 600)))
+            }
+        }
+    }
+
+    func buffer(_ pairs: [(Double, Double)]) {
+        ranges.withLock { $0 = pairs }
+    }
+
+    func dropConnection() {
+        NotificationCenter.default.post(name: .AVPlayerItemFailedToPlayToEndTime, object: self,
+            userInfo: [AVPlayerItemFailedToPlayToEndTimeErrorKey: URLError(.networkConnectionLost)])
+    }
+}
+
 private final class SystemTestPlayer: AVPlayer, @unchecked Sendable {
+    let clock = Mutex<Double?>(nil)
+    override func currentTime() -> CMTime {
+        guard let seconds = clock.withLock({ $0 }) else { return super.currentTime() }
+        return CMTime(seconds: seconds, preferredTimescale: 600)
+    }
+
+    private let failed = Mutex(false)
+    override var status: AVPlayer.Status {
+        failed.withLock { $0 ? .failed : .readyToPlay }
+    }
+    func simulateFailure() {
+        willChangeValue(forKey: "status")
+        failed.withLock { $0 = true }
+        didChangeValue(forKey: "status")
+    }
     private let playing = Mutex(false)
     let seeks = Mutex<[Double]>([])
     override func play() { playing.withLock { $0 = true } }
@@ -141,6 +180,8 @@ private final class FakeMusicSource: SonoraSource {
 
     var streamRejection: SonoraFailure?
     var simulatedStream = false
+    var failStarts = 0
+    var useBuffer = false
 
     func hasSession() async throws -> Bool {
         if let streamRejection { throw streamRejection }
@@ -176,6 +217,15 @@ private final class FakeMusicSource: SonoraSource {
     func prepare(_ track: SonoraTrack) async throws -> AVPlayerItem {
         requests.append(track.id)
         try checkRequest()
+        if failStarts > 0 {
+            failStarts -= 1
+            throw URLError(.notConnectedToInternet)
+        }
+        if useBuffer {
+            let asset = AVMutableComposition()
+            asset.insertEmptyTimeRange(CMTimeRange(start: .zero, duration: CMTime(seconds: 20, preferredTimescale: 1)))
+            return BufferedItem(asset: asset)
+        }
         if simulatedStream {
             let asset = AVMutableComposition()
             asset.insertEmptyTimeRange(CMTimeRange(start: .zero, duration: CMTime(seconds: 20, preferredTimescale: 1)))
@@ -229,6 +279,294 @@ struct SonoraTests {
         let model = SonoraPlayer(source: source, player: engine, root: root)
         model.isSelected = true
         return (model, source, engine)
+    }
+
+    @Test func theLastSecondWaitsForContiguousAudioAndResumesWithoutATap() async throws {
+        let (model, source, engine, system) = try systemFixture()
+        await model.refresh()
+        source.useBuffer = true
+        await model.play([source.tracks[0], source.tracks[0]], at: 1)
+        let item = try #require(engine.currentItem as? BufferedItem)
+        engine.clock.withLock { $0 = 5 }
+        item.buffer([(0, 9)])
+        try await waitForCondition { model.playbackTime.value == 5 }
+        #expect(engine.rate == 1)
+        item.buffer([(0, 5.9), (7, 20)])
+        try await waitForCondition { engine.rate == 0 }
+        #expect(model.errorMessage == nil)
+        #expect(model.queue?.current.id == 1)
+        #expect(model.playbackTime.value == 5)
+        item.buffer([(0, 8.5)])
+        try await Task.sleep(for: .milliseconds(500))
+        #expect(engine.rate == 0)
+        item.buffer([(0, 7), (7, 9.5)])
+        try await waitForCondition { engine.rate == 1 }
+        #expect(engine.currentItem === item)
+        #expect(system.starts == 1)
+        #expect(source.requests == ["library", "t-1"])
+        engine.clock.withLock { $0 = 19.25 }
+        item.buffer([(18, 20)])
+        try await waitForCondition { model.playbackTime.value == 19.25 }
+        #expect(engine.rate == 1)
+        await model.disconnect()
+    }
+
+    @Test(arguments: ["button", "system", "leave", "disconnect"])
+    func deliberatePauseDuringBufferingNeverAutoStarts(action: String) async throws {
+        let (model, source, engine, system) = try systemFixture()
+        await model.refresh()
+        source.useBuffer = true
+        await model.play(source.tracks, at: 0)
+        let item = try #require(engine.currentItem as? BufferedItem)
+        engine.clock.withLock { $0 = 5 }
+        item.buffer([(4, 6)])
+        try await waitForCondition { engine.rate == 0 }
+        switch action {
+        case "button": model.toggle()
+        case "system":
+            let send = try #require(system.handler)
+            await send(.pause)
+        case "leave": model.leave()
+        default: await model.disconnect()
+        }
+        item.buffer([(4, 12)])
+        try await Task.sleep(for: .milliseconds(600))
+        #expect(engine.rate == 0)
+        #expect(source.requests == ["library", "t-1"])
+    }
+
+    @Test func droppedConnectionReopensTheSameOccurrenceAtTheLastSecond() async throws {
+        let (model, source, engine, _) = try systemFixture()
+        await model.refresh()
+        source.useBuffer = true
+        await model.play([source.tracks[0], source.tracks[0]], at: 1)
+        let old = try #require(engine.currentItem as? BufferedItem)
+        engine.clock.withLock { $0 = 7.25 }
+        old.buffer([(0, 18)])
+        try await waitForCondition { model.playbackTime.value == 7.25 }
+        old.dropConnection()
+        try await Task.sleep(for: .milliseconds(120))
+        #expect(model.playbackTime.value == 7.25)
+        for _ in 0..<80 where source.requests.count < 3 { try await Task.sleep(for: .milliseconds(25)) }
+        try await waitForCondition { engine.currentItem != nil && engine.currentItem !== old && engine.rate == 1 }
+        old.dropConnection()
+        #expect(engine.seeks.withLock { $0 } == [7.25])
+        #expect(source.requests == ["library", "t-1", "t-1"])
+        #expect(model.queue?.current.id == 1)
+        #expect(model.errorMessage == nil)
+        await model.disconnect()
+    }
+
+    @Test(arguments: ["recover", "pause", "disconnect", "skip", "denied"])
+    func lossDuringStartupRechecksTheCurrentIntentAndAccount(action: String) async throws {
+        let (model, source, engine, _) = try systemFixture()
+        await model.refresh()
+        source.failStarts = 1
+        await model.play(source.tracks, at: 0)
+        switch action {
+        case "pause": model.toggle()
+        case "disconnect": await model.disconnect()
+        case "skip": await model.step(1)
+        case "denied": source.streamRejection = .forbidden
+        default: break
+        }
+        try await Task.sleep(for: .milliseconds(1500))
+        if action == "recover" {
+            #expect(source.requests == ["library", "t-1", "t-1"])
+            #expect(engine.rate == 1)
+        } else if action == "skip" {
+            #expect(source.requests == ["library", "t-1", "t-2"])
+            #expect(model.current?.id == "t-2")
+        } else {
+            #expect(source.requests == ["library", "t-1"])
+            #expect(engine.rate == 0)
+            if action != "pause" { #expect(!model.hasLibrary) }
+        }
+        await model.disconnect()
+    }
+
+    @Test func downloadedFLACResumesOnAFreshPlayerAfterMediaServiceFailureWithoutS3() async throws {
+        let root = storage()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (online, source, _, _) = try systemFixture(root: root)
+        let bytes = try testRecording(seconds: 8)
+        source.recording = bytes
+        source.tracks = try edition(size: bytes.count)
+        let track = source.tracks[0]
+        await online.refresh()
+        await online.download([track])
+        let (model, server, engine, output) = try systemFixture(root: root)
+        engine.isMuted = true
+        server.active = false
+        await model.play([track, track], at: 1)
+        let file = try #require(model.localFile(track))
+        let item = try #require(engine.currentItem)
+        #expect((item.asset as? AVURLAsset)?.url == file)
+        #expect(item.preferredForwardBufferDuration == 0)
+        engine.clock.withLock { $0 = 2.25 }
+        try await waitForCondition { model.playbackTime.value == 2.25 }
+        NotificationCenter.default.post(name: .AVPlayerItemFailedToPlayToEndTime, object: item,
+            userInfo: [AVPlayerItemFailedToPlayToEndTimeErrorKey: NSError(domain: AVFoundationErrorDomain, code: -11819)])
+        try await waitForCondition { output.handler == nil }
+        #expect(model.errorMessage?.contains("Play") == true)
+        #expect(model.playbackTime.value == 2.25)
+        #expect(model.queue?.current.id == 1)
+        #expect(server.audioActivations == 1)
+        model.toggle()
+        try await waitForCondition { output.starts == 2 }
+        let fresh = try #require(output.lastPlayer)
+        #expect(fresh !== engine)
+        #expect((fresh.currentItem?.asset as? AVURLAsset)?.url == file)
+        for _ in 0..<150 where !(fresh.currentTime().seconds > 2.4) { try await Task.sleep(for: .milliseconds(20)) }
+        #expect(fresh.currentTime().seconds > 2.4)
+        #expect(try Data(contentsOf: file) == bytes)
+        #expect(server.requests.isEmpty)
+        #expect(server.transferCount == 0)
+        await model.disconnect()
+    }
+
+#if os(iOS)
+    @Test(arguments: ["resume", "denied", "pause", "leave"])
+    func audioSessionInterruptionResumesOnlyAnEligibleItem(action: String) async throws {
+        let (model, source, engine, system) = try systemFixture()
+        await model.refresh()
+        await model.play(source.tracks, at: 1)
+        let item = try #require(engine.currentItem)
+        let send = try #require(system.handler)
+        func interrupt(_ type: AVAudioSession.InterruptionType) {
+            NotificationCenter.default.post(name: AVAudioSession.interruptionNotification,
+                object: AVAudioSession.sharedInstance(), userInfo: [
+                    AVAudioSessionInterruptionTypeKey: type.rawValue,
+                    AVAudioSessionInterruptionOptionKey: action == "denied" ? UInt(0) : AVAudioSession.InterruptionOptions.shouldResume.rawValue
+                ])
+        }
+        interrupt(.began)
+        try await waitForCondition { engine.rate == 0 }
+        if action == "pause" { await send(.pause) }
+        if action == "leave" { model.leave() }
+        interrupt(.ended)
+        try await Task.sleep(for: .milliseconds(80))
+        #expect(engine.rate == (action == "resume" ? 1 : 0))
+        #expect(source.audioActivations == (action == "resume" ? 2 : 1))
+        #expect(engine.currentItem === item)
+        #expect(source.requests == ["library", "t-2"])
+        await model.disconnect()
+    }
+#endif
+
+    @Test func failedPlayerReleasesCommandsAndRetriesTheExactOccurrenceOnANewEngine() async throws {
+        let (model, source, broken, system) = try systemFixture()
+        await model.refresh()
+        broken.isMuted = true
+        broken.volume = 0.25
+        broken.clock.withLock { $0 = 5.25 }
+        let track = source.tracks[0]
+        await model.play([track, track, source.tracks[1]], at: 1)
+        let oldCommand = try #require(system.handler)
+        let oldItem = try #require(broken.currentItem)
+        try await waitForCondition { model.playbackTime.value == 5.25 }
+        broken.simulateFailure()
+        try await waitForCondition { system.handler == nil && model.errorMessage != nil }
+        #expect(!model.isPlaying)
+        #expect(model.playbackTime.value == 5.25)
+        #expect(model.errorMessage?.contains("Play") == true)
+        #expect(model.queue?.current.id == 1)
+        #expect(source.audioActivations == 1)
+        await oldCommand(.next)
+        model.toggle()
+        try await waitForCondition { system.starts == 2 }
+        let fresh = try #require(system.lastPlayer)
+        #expect(fresh !== broken)
+        #expect(fresh.currentItem != nil)
+        #expect(fresh.isMuted)
+        #expect(fresh.volume == 0.25)
+        for _ in 0..<150 where !(fresh.currentTime().seconds > 5.3) { try await Task.sleep(for: .milliseconds(20)) }
+        #expect(fresh.currentTime().seconds > 5.3)
+        try await waitForCondition { model.playbackTime.value > 5.3 }
+        #expect(model.errorMessage == nil)
+        #expect(source.requests == ["library", track.id, track.id])
+        await model.finished(oldItem)
+        await oldCommand(.pause)
+        broken.simulateFailure()
+        try await Task.sleep(for: .milliseconds(30))
+        #expect(model.queue?.current.id == 1)
+        #expect(system.lastPlayer === fresh)
+        #expect(system.handler != nil)
+        #expect(source.audioActivations == 2)
+        await model.disconnect()
+    }
+
+    @Test func newSelectionBeforeTheFailureCallbackNeverUsesTheFailedPlayer() async throws {
+        let (model, source, broken, system) = try systemFixture()
+        await model.refresh()
+        broken.isMuted = true
+        await model.play(source.tracks, at: 0)
+        broken.simulateFailure()
+        await model.play(source.tracks, at: 2)
+        try await Task.sleep(for: .milliseconds(30))
+        let fresh = try #require(system.lastPlayer)
+        #expect(fresh !== broken)
+        #expect(fresh.currentItem != nil)
+        #expect(model.current?.id == "t-3")
+        #expect(model.errorMessage == nil)
+        #expect(source.audioActivations == 2)
+        await model.disconnect()
+    }
+
+    @Test func failedPlayerCannotFinishAnOldPreparationOrResumeAfterLogout() async throws {
+        let (model, source, broken, system) = try systemFixture()
+        await model.refresh()
+        source.blockFirst = true
+        let loading = Task { await model.play(source.tracks, at: 0) }
+        try await waitForCondition { source.gate != nil }
+        broken.simulateFailure()
+        try await Task.sleep(for: .milliseconds(60))
+        source.gate?.resume()
+        await loading.value
+        #expect(!model.isPreparing)
+        #expect(source.audioActivations == 0)
+        #expect(system.handler == nil)
+        #expect(model.current?.id == "t-1")
+        await model.disconnect()
+        broken.simulateFailure()
+        model.toggle()
+        try await Task.sleep(for: .milliseconds(30))
+        #expect(model.errorMessage == nil)
+        #expect(model.current == nil)
+        #expect(system.starts == 0)
+    }
+
+#if os(iOS)
+    @Test func mediaServicesResetWaitsForExplicitPlayAndRebindsControls() async throws {
+        let (model, source, old, system) = try systemFixture()
+        await model.refresh()
+        old.isMuted = true
+        await model.play(source.tracks, at: 2)
+        NotificationCenter.default.post(name: AVAudioSession.mediaServicesWereResetNotification,
+                                        object: AVAudioSession.sharedInstance())
+        try await waitForCondition { system.handler == nil }
+        #expect(source.audioActivations == 1)
+        #expect(model.current?.id == "t-3")
+        model.toggle()
+        try await waitForCondition { system.starts == 2 }
+        #expect(system.lastPlayer !== old)
+        #expect(source.audioActivations == 2)
+        await model.disconnect()
+    }
+#endif
+
+    @Test func streamedPlaybackUsesAShortBufferAndStartsWithoutWaitingForAFullTrack() async throws {
+        let (model, source, engine, _) = try systemFixture()
+        await model.refresh()
+        await model.play(source.tracks, at: 0)
+        let item = try #require(engine.currentItem)
+        #expect((1...8).contains(item.preferredForwardBufferDuration))
+        #expect(!engine.automaticallyWaitsToMinimizeStalling)
+        model.toggle()
+        model.toggle()
+        #expect(engine.currentItem === item)
+        #expect(source.requests == ["library", "t-1"])
+        await model.disconnect()
     }
 
     @Test func editingUpcomingDuplicatesKeepsThePausedItemAndSystemQueue() async throws {
@@ -1676,7 +2014,7 @@ struct SonoraTests {
         #expect(calls.allSatisfy { $0.1 == .zero && $0.2 == .zero })
     }
 
-    private func testRecording() throws -> Data {
+    private func testRecording(seconds: Int = 1) throws -> Data {
         let file = storage().appendingPathExtension("flac")
         defer { try? FileManager.default.removeItem(at: file) }
         let audio = try AVAudioFile(forWriting: file, settings: [
@@ -1686,7 +2024,7 @@ struct SonoraTests {
         buffer.frameLength = 48_000
         let samples = try #require(buffer.floatChannelData)[0]
         for frame in 0..<48_000 { samples[frame] = Float(0.05 * sin(Double(frame) / 30)) }
-        try audio.write(from: buffer)
+        for _ in 0..<seconds { try audio.write(from: buffer) }
         audio.close()
         return try Data(contentsOf: file)
     }

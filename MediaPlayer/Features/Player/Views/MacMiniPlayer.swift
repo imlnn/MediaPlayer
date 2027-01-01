@@ -123,7 +123,7 @@ struct PlaybackCommands: Commands {
                 Button("Show Library") { openWindow(id: MainWindowNavigation.windowID) }
                 Divider()
                 Group {
-                    Button(sonora.isPlaying || sonora.isPreparing ? "Pause" : "Play") { sonora.toggle() }
+                    Button(sonora.showsPause ? "Pause" : "Play") { sonora.toggle() }
                         .keyboardShortcut("p", modifiers: [.command, .shift])
                     Button("Previous Track") { Task { await sonora.step(-1) } }
                         .keyboardShortcut(.leftArrow, modifiers: [.command, .option])

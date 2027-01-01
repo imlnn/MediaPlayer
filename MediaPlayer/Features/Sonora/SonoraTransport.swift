@@ -24,8 +24,8 @@ struct SonoraTransport: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel("Open player")
                 .accessibilityValue([model.current?.title, model.current?.artist].compactMap { $0 }.joined(separator: ", "))
-            Button(model.isPlaying || model.isPreparing ? "Pause" : "Play",
-                   systemImage: model.isPlaying || model.isPreparing ? "pause.fill" : "play.fill",
+            Button(model.showsPause ? "Pause" : "Play",
+                   systemImage: model.showsPause ? "pause.fill" : "play.fill",
                    action: model.toggle)
                 .frame(width: 44, height: 44)
             Button("Next", systemImage: "forward.fill") { Task { await model.step(1) } }
@@ -132,7 +132,7 @@ struct SonoraTransport: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 SonoraTrackActions(model: model, track: track)
             }
-            Text((model.isDemo ? "Demo" : model.saved[track.id] == nil ? "S3" : "Downloaded") +
+            Text(model.isBuffering ? "Buffering…" : (model.isDemo ? "Demo" : model.saved[track.id] == nil ? "S3" : "Downloaded") +
                  " · " + track.sonoraFormat)
                 .font(.caption.bold()).foregroundStyle(SonoraStyle.accent(scheme))
         }
@@ -144,12 +144,12 @@ struct SonoraTransport: View {
             if let track = model.current { SonoraArtwork(model: model, track: track, size: 48) }
             VStack(alignment: .leading, spacing: 3) {
                 Text(model.current?.title ?? "Sonora").font(.headline)
-                Text(model.current?.artist ?? (model.connected ? "Choose a song" : "Sign in with Clavis ID"))
+                Text(model.isBuffering ? "Buffering…" : model.current?.artist ?? (model.connected ? "Choose a song" : "Sign in with Clavis ID"))
                     .foregroundStyle(.secondary)
             }
             .lineLimit(1)
             .frame(maxWidth: .infinity, alignment: .leading)
-            if model.isPreparing { ProgressView().controlSize(.small) }
+            if model.isPreparing || model.isBuffering { ProgressView().controlSize(.small) }
 #if os(macOS)
             if let track = model.current, !inMenuBar {
                 SonoraTrackActions(model: model, track: track)
@@ -173,7 +173,7 @@ struct SonoraTransport: View {
             }
             .foregroundStyle(model.mode.shuffle ? Color.accentColor : .secondary)
             Button("Previous", systemImage: "backward.fill") { Task { await model.step(-1) } }
-            let active = model.isPlaying || model.isPreparing
+            let active = model.showsPause
 #if os(iOS)
             Button(action: model.toggle) {
                 Image(systemName: active ? "pause.fill" : "play.fill")

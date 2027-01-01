@@ -15,7 +15,8 @@ final class SonoraMediaCenter: SonoraSystemPlayback {
     func begin(player: AVPlayer, send: @escaping SonoraCommandHandler) {
         end()
 #if os(iOS)
-        // The source owns one AVPlayer. Reuse its session as queue entries change.
+        // Reuse a session across songs only while the same player owns it.
+        if session?.players.first !== player { session = nil }
         let session = self.session ?? MPNowPlayingSession(players: [player])
         session.automaticallyPublishesNowPlayingInfo = false
         self.session = session

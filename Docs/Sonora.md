@@ -37,6 +37,12 @@ Start an S3 song in Trackfold to use the iPhone Lock Screen, Control Center or M
 
 Switching to Music, reaching the end of the queue, signing out or losing access releases Sonora’s controls. The app only sends display information to the system. The storage location and session stay private.
 
+## When playback is interrupted
+
+If the stream runs low, Trackfold shows **Buffering…** when about one second of continuous audio remains. It resumes automatically after four seconds have loaded or the end of the song is available. If the connection drops, Trackfold can reopen the same queue entry at the last playback position. Press **Pause** to cancel automatic playback.
+
+Downloads play directly from the saved FLAC. After a temporary audio interruption, playback resumes when iOS permits it. If the system resets its media service, tap **Play** to continue from your position. The queue and downloads stay in place.
+
 ## Multi-disc releases
 
 Sonora identifies each release by the exact library folder, including when two editions share a title. The Albums view uses album credits and the first available cover in disc order. Song rows and Artists keep each performer. When tags differ, album details use the first populated value in disc order. Unknown years are hidden. The album queue and offline catalog sort by disc then track, with missing disc numbers treated as disc one. Search limits playback to the visible rows. **Download Album** always saves the complete S3 release, even from a search result.
