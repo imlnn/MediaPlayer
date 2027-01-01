@@ -14,6 +14,10 @@ struct AudioRoutePickerButton: View {
     var body: some View {
         if usesGlassBackground {
             routePicker
+#if os(iOS)
+                .frame(width: 44, height: 44)
+                .padding(3)
+#else
                 .frame(
                     width: PlayerControlMetrics.compactButtonSize,
                     height: PlayerControlMetrics.compactButtonSize
@@ -23,6 +27,7 @@ struct AudioRoutePickerButton: View {
                     height: PlayerControlMetrics.regularButtonSize
                 )
                 .padding(PlayerControlMetrics.glassButtonPadding)
+#endif
                 .glassEffect(.regular.interactive(), in: Circle())
         } else {
             routePicker

@@ -47,6 +47,120 @@ final class MediaPlayerUITests: XCTestCase {
         capture("welcome")
     }
     @MainActor
+    func testSonoraNowPlayingRotationAndTrackActions() {
+        let app = XCUIApplication()
+        let device = XCUIDevice.shared
+        device.orientation = .portrait
+        defer { device.orientation = .portrait }
+        app.launch()
+        for title in ["Try Offline Demo", "Soundcheck", "Play Album", "Open player"] {
+            let button = app.buttons[title].firstMatch
+            XCTAssertTrue(button.waitForExistence(timeout: 8), title)
+            button.tap()
+        }
+        let close = app.buttons["Close player"]
+        XCTAssertTrue(close.waitForExistence(timeout: 5))
+        // The mini player stays mounted behind the sheet and has the same transport labels.
+        let player = app.scrollViews.containing(.button, identifier: "Close player").firstMatch
+        let pause = player.buttons["Pause"].firstMatch
+        XCTAssertTrue(pause.waitForExistence(timeout: 5))
+        pause.tap()
+        let play = player.buttons["Play"].firstMatch
+        XCTAssertTrue(play.waitForExistence(timeout: 5))
+        let slider = app.sliders["Playback position"].firstMatch
+        XCTAssertTrue(slider.waitForExistence(timeout: 5))
+        let elapsed = slider.value as? String
+        let actions = app.buttons["Track actions"].firstMatch
+        let route = app.buttons["AirPlay"].firstMatch
+        XCTAssertTrue(route.isHittable)
+        let routeSize = route.frame.size
+        capture("local-portrait")
+        device.orientation = .landscapeLeft
+        XCTAssertGreaterThan(app.frame.width, app.frame.height)
+        capture("local-landscape")
+        let hidden = ["Close player", "Previous", "Play", "Next", "Shuffle"].filter {
+            !player.buttons[$0].firstMatch.isHittable
+        }
+        guard actions.exists && hidden.isEmpty && slider.isHittable &&
+                min(routeSize.width, routeSize.height) >= 44 else {
+            return XCTFail("Unreachable without scrolling: \(hidden), seek visible: \(slider.isHittable), track actions: \(actions.exists), AirPlay: \(routeSize)")
+        }
+        XCTAssertTrue(actions.isHittable)
+        XCTAssertGreaterThanOrEqual(actions.frame.height, 44)
+        XCTAssertGreaterThanOrEqual(actions.frame.width, 44)
+        XCTAssertGreaterThan(slider.frame.minX, app.frame.width * 0.30)
+        XCTAssertEqual(elapsed, slider.value as? String)
+        device.orientation = .portrait
+        XCTAssertTrue(actions.isHittable)
+        actions.tap()
+        let info = app.buttons["Track Info"].firstMatch
+        XCTAssertTrue(info.waitForExistence(timeout: 5))
+        capture("local-menu")
+        info.tap()
+        XCTAssertTrue(app.staticTexts["Folder"].waitForExistence(timeout: 5))
+        app.buttons["Done"].firstMatch.tap()
+        actions.tap()
+        let pi = app.buttons["Play on Demo Pi…"].firstMatch
+        XCTAssertTrue(pi.waitForExistence(timeout: 5))
+        pi.tap()
+        let propose = app.buttons["Play on Pi…"].firstMatch
+        XCTAssertTrue(propose.waitForExistence(timeout: 6))
+        XCTAssertTrue(app.buttons["Add to Pi Queue"].exists)
+        XCTAssertFalse(app.buttons["Stop"].exists)
+        capture("local-proposal")
+        propose.tap()
+        XCTAssertTrue(app.buttons["Replace Queue and Play"].waitForExistence(timeout: 4))
+        // Compact confirmation popovers can use the outside region as their cancel action.
+        let cancel = app.buttons["Cancel"].firstMatch
+        if cancel.exists {
+            cancel.tap()
+        } else {
+            app.otherElements["PopoverDismissRegion"].firstMatch.tap()
+        }
+        XCTAssertTrue(app.buttons["Replace Queue and Play"].waitForNonExistence(timeout: 4))
+        XCTAssertFalse(app.buttons["Stop"].exists)
+        app.buttons["Done"].firstMatch.tap()
+        XCTAssertTrue(close.waitForExistence(timeout: 5))
+        XCTAssertTrue(play.isHittable)
+        XCTAssertEqual(elapsed, slider.value as? String)
+        close.tap()
+        XCTAssertTrue(app.buttons["Open player"].waitForExistence(timeout: 5))
+    }
+
+    @MainActor
+    func testSonoraLargeTextPlaybackControls() {
+        let app = XCUIApplication()
+        app.launchArguments += ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"]
+        app.launch()
+        for title in ["Try Offline Demo", "Soundcheck", "Play Album", "Open player"] {
+            let button = app.buttons[title].firstMatch
+            XCTAssertTrue(button.waitForExistence(timeout: 8), title)
+            if !button.isHittable { app.swipeUp() }
+            button.tap()
+        }
+        let player = app.scrollViews.containing(.button, identifier: "Close player").firstMatch
+        XCTAssertTrue(player.waitForExistence(timeout: 5))
+        capture("local-large-title")
+        let title = player.staticTexts["Tide"].firstMatch
+        XCTAssertGreaterThan(title.frame.height, 44, "The title must honor the accessibility text size")
+        let actions = player.buttons["Track actions"].firstMatch
+        if !actions.isHittable { player.swipeUp() }
+        XCTAssertTrue(actions.isHittable)
+        let previous = player.buttons["Previous"].firstMatch
+        let bounds = app.frame.intersection(player.frame)
+        if !previous.isHittable || previous.frame.maxY > bounds.maxY - 12 { player.swipeUp() }
+        capture("local-large-controls")
+        let slider = player.sliders["Playback position"].firstMatch
+        for label in ["Previous", "Next", "Shuffle", "Repeat"] {
+            let control = player.buttons[label].firstMatch
+            XCTAssertTrue(control.isHittable, label)
+            XCTAssertTrue(bounds.contains(control.frame), label)
+            XCTAssertGreaterThanOrEqual(control.frame.minX, slider.frame.minX - 1, label)
+            XCTAssertLessThanOrEqual(control.frame.maxX, slider.frame.maxX + 1, label)
+        }
+    }
+
+    @MainActor
     func testSonoraDemoAlbumAndPlayer() {
         let app = XCUIApplication()
         app.launch()

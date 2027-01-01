@@ -36,13 +36,14 @@ struct SonoraTransport: View {
         .buttonStyle(SonoraTransportButton())
         .tint(SonoraStyle.accent(scheme))
         .sheet(isPresented: $showDetails) {
-            ScrollView {
-                details
-                    .frame(maxWidth: 450)
-                    .frame(maxWidth: .infinity)
+            GeometryReader { proxy in
+                ScrollView {
+                    details(in: proxy.size)
+                        .frame(maxWidth: .infinity)
+                }
+                .scrollBounceBehavior(.basedOnSize)
+                .defaultScrollAnchor(.center, for: .alignment)
             }
-            .scrollBounceBehavior(.basedOnSize)
-            .defaultScrollAnchor(.center, for: .alignment)
             .background { if scheme == .dark { SonoraStyle.surface.ignoresSafeArea() } }
             .tint(SonoraStyle.accent(scheme))
             .presentationDragIndicator(.visible)
@@ -78,11 +79,16 @@ struct SonoraTransport: View {
     }
 
 #if os(iOS)
-    private var details: some View {
-        VStack(spacing: 20) {
+    private func details(in size: CGSize) -> some View {
+        let wide = size.width >= 580 && size.width > size.height && !typeSize.isAccessibilitySize
+        let layout = wide ? AnyLayout(HStackLayout(spacing: 30)) : AnyLayout(VStackLayout(spacing: 22))
+        let width = min(size.width, wide ? 890 : 450)
+        let artLimit = wide ? width * 0.39 : min(width - 44, typeSize.isAccessibilitySize ? 180 : 340)
+        let edge = max(100, min(artLimit, size.height - (wide ? 94 : 382)))
+        return VStack(spacing: wide ? 8 : 16) {
             HStack {
                 Button { showDetails = false } label: {
-                    Image(systemName: "chevron.down").frame(width: 44, height: 44).contentShape(Rectangle())
+                    Image(systemName: "chevron.down").frame(width: 50, height: 50).contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Close player")
@@ -92,26 +98,44 @@ struct SonoraTransport: View {
                 AudioRoutePickerButton(usesGlassBackground: true)
             }
             if let track = model.current {
-                GeometryReader { proxy in
-                    SonoraArtwork(model: model, track: track, size: proxy.size.width)
+                layout {
+                    SonoraArtwork(model: model, track: track, size: edge)
+                        .background(SonoraStyle.ink)
+                        .clipShape(RoundedRectangle(cornerRadius: 20))
+                        .overlay { RoundedRectangle(cornerRadius: 20).strokeBorder(.primary.opacity(0.08)) }
+                        .shadow(color: .black.opacity(0.16), radius: 14, y: 7)
+                    VStack(spacing: wide ? 12 : 18) {
+                        songDetails(track)
+                        progress
+                        controls
+                            .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                    }
+                    .frame(maxWidth: .infinity)
                 }
-                .aspectRatio(1, contentMode: .fit)
-                .frame(maxWidth: typeSize.isAccessibilitySize ? 180 : 340)
-                VStack(spacing: 6) {
+            }
+        }
+        .padding(.horizontal, 22)
+        .padding(.top, wide ? 8 : 16)
+        .padding(.bottom, wide ? 14 : 26)
+        .frame(maxWidth: width)
+    }
+
+    private func songDetails(_ track: SonoraTrack) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 3) {
                     Text(track.title).font(.title.bold()).accessibilityAddTraits(.isHeader)
                     Text(track.artist).font(.title3).foregroundStyle(.secondary)
                     Text(track.album).font(.subheadline).foregroundStyle(.secondary)
-                    Text((model.isDemo ? "Demo" : model.saved[track.id] == nil ? "S3" : "Downloaded") +
-                         " · " + track.sonoraFormat)
-                        .font(.caption.bold()).foregroundStyle(SonoraStyle.accent(scheme))
-                }.multilineTextAlignment(.center)
+                }
+                .lineLimit(typeSize.isAccessibilitySize ? nil : 2)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                SonoraTrackActions(model: model, track: track)
             }
-            progress
-            controls
+            Text((model.isDemo ? "Demo" : model.saved[track.id] == nil ? "S3" : "Downloaded") +
+                 " · " + track.sonoraFormat)
+                .font(.caption.bold()).foregroundStyle(SonoraStyle.accent(scheme))
         }
-        .padding(.horizontal, 22)
-        .padding(.top, 18)
-        .padding(.bottom, 30)
     }
 #endif
 
@@ -126,6 +150,11 @@ struct SonoraTransport: View {
             .lineLimit(1)
             .frame(maxWidth: .infinity, alignment: .leading)
             if model.isPreparing { ProgressView().controlSize(.small) }
+#if os(macOS)
+            if let track = model.current, !inMenuBar {
+                SonoraTrackActions(model: model, track: track)
+            }
+#endif
         }
     }
 
@@ -207,6 +236,49 @@ private struct SonoraTransportButton: ButtonStyle {
     }
 }
 #endif
+
+private struct SonoraTrackActions: View {
+    @ObservedObject var model: SonoraPlayer
+    let track: SonoraTrack
+    @State private var details: SonoraTrack?
+    @State private var proposal: PiSelection?
+
+    var body: some View {
+        Menu {
+            Button("Track Info", systemImage: "info.circle") { details = track }
+            if let remote = model.pi {
+                Button(remote.demo ? "Play on Demo Pi…" : "Play on Raspberry Pi…", systemImage: "hifispeaker") {
+                    guard model.pi === remote else { return }
+                    proposal = PiSelection(tracks: [track])
+                }
+            }
+        } label: {
+            Image(systemName: "ellipsis")
+#if os(iOS)
+                .font(.headline)
+                .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                .frame(width: 44, height: 44)
+                .background(.quaternary, in: Circle())
+                .contentShape(Circle())
+#endif
+        }
+        .accessibilityLabel("Track actions")
+        .menuIndicator(.hidden)
+#if os(macOS)
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+#else
+        .buttonStyle(.plain)
+#endif
+        .sheet(item: $details) { SonoraTrackInfo(item: $0, model: model) }
+        .sheet(item: $proposal) { selection in
+            if let remote = model.pi {
+                PiRemoteView(remote: remote, catalog: model.catalog, proposed: selection.tracks)
+            }
+        }
+        .onChange(of: model.pi.map(ObjectIdentifier.init)) { proposal = nil }
+    }
+}
 
 private struct SonoraProgress: View {
     @ObservedObject var time: PlaybackTimeState

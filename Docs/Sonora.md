@@ -16,7 +16,7 @@ Quick Search displays the first 50 results and keeps the full matching selection
 
 The account menu offers **Raspberry Pi** only when the server explicitly grants `can_control_pi` for the current session. A listener can stream and download independently. The demo identifies its simulated device as **Demo Pi**.
 
-1. Open a song’s menu and choose **Play on Raspberry Pi…** or send the album. Check the selection and current queue in the remote.
+1. In the expanded iPhone player or the Mac library player, open **Track actions** (•••) beside the title and choose **Play on Raspberry Pi…**. You can also use a song’s menu in the library or send a whole album. Check the selection and current queue in the remote.
 2. **Add to Pi Queue** appends the selection. **Play on Pi…** requires confirmation to replace the queue, including queues owned by another player. Selections have a 300-track limit. The current queue and selection together can have up to 2,500 entries.
 3. Use the remote to pause, skip, seek or stop. Its queue menu can jump to an occurrence, move it next or remove it. Local playback continues independently. Closing the remote and signing out do not stop the Pi.
 4. After a conflict or network failure, check the latest queue before trying again. Commands carry the revision and a request ID. Commands are never retried automatically.
@@ -25,7 +25,7 @@ The Pi view, offline fixture and command codec come from [the upstream Sonora wo
 
 ## Listening on iPhone
 
-Use the source picker below the search field and the Songs, Albums and Artists menu. Tap a song to start playback. The bottom player lets you pause and skip. Tap the title for seeking, shuffle, repeat and audio output. Sonora uses the iOS playback audio session and background audio mode. If audio activation fails, check your output and tap Play to retry. The account menu lets you refresh S3 independently of Music.
+Use the source picker below the search field and the Songs, Albums and Artists menu. Tap a song to start playback. The bottom player lets you pause and skip. Tap the title for seeking, shuffle, repeat and AirPlay. Turn the phone sideways to see the artwork beside the controls. At accessibility text sizes the player keeps a scrollable column. Choose **Track actions** (•••) → **Track Info** to see album credits and audio details without leaving the player. Sonora uses the iOS playback audio session and background audio mode. If audio activation fails, check your output and tap Play to retry. The account menu lets you refresh S3 independently of Music.
 
 Tap the download arrow beside a song or album. Touch and hold a song to see more actions. Open **Downloaded** for offline listening. Use the account menu to sign out and remove local copies. Neither signing out nor deleting a download changes S3.
 
