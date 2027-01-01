@@ -91,6 +91,19 @@ private final class BufferedItem: AVPlayerItem, @unchecked Sendable {
 }
 
 private final class SystemTestPlayer: AVPlayer, @unchecked Sendable {
+    // Observe the state at handoff, before AVPlayer itself can start loading.
+    let installedWithTimeRange = Mutex(false)
+    override func replaceCurrentItem(with item: AVPlayerItem?) {
+        var ready = false
+        if let item, case .loaded(let tracks) = item.asset.status(of: .tracks),
+           let audio = tracks.first(where: { $0.mediaType == .audio }),
+           case .loaded(let range) = audio.status(of: .timeRange) {
+            ready = range.duration.seconds > 0
+        }
+        installedWithTimeRange.withLock { $0 = ready }
+        super.replaceCurrentItem(with: item)
+    }
+
     let clock = Mutex<Double?>(nil)
     override func currentTime() -> CMTime {
         guard let seconds = clock.withLock({ $0 }) else { return super.currentTime() }
@@ -386,6 +399,106 @@ struct SonoraTests {
     }
 
     @Test(arguments: [true, false])
+    func draggingPreparesExactOfflineAudioWithoutInterruptingTheCurrentItem(paused: Bool) async throws {
+        let root = storage()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (model, source, player, system) = try systemFixture(root: root)
+        let bytes = try testRecording(seconds: 9)
+        source.recording = bytes
+        source.tracks = try edition(size: bytes.count)
+        let track = source.tracks[0]
+        await model.refresh()
+        await model.download([track])
+        source.offline = true
+        await model.play([track, track], at: 1)
+        let initial = try #require(player.currentItem)
+        let control = model.seekControl
+        let first = control.begin()
+        let again = control.begin()
+        if paused { model.toggle() }
+        await first?.value
+        #expect(player.currentItem === initial)
+        #expect(player.seeks.withLock { $0 }.isEmpty)
+        #expect(player.rate == (paused ? 0 : 1))
+        model.enqueue(track, at: .last)
+        control.commit(3.75)
+        #expect(player.installedWithTimeRange.withLock { $0 })
+        #expect(player.currentItem !== initial)
+        #expect(player.rate == (paused ? 0 : 1))
+        #expect(player.seeks.withLock { $0 } == [3.75])
+        #expect(model.queue?.current.id == 1)
+        #expect(source.audioActivations == 1)
+        #expect(source.requests == ["library"])
+        #expect(system.starts == 1)
+        #expect(first != nil && first == again)
+        #expect(control.begin() == nil)
+        control.commit(1.5)
+        #expect(player.seeks.withLock { $0 } == [3.75, 1.5])
+        await model.disconnect()
+    }
+
+    @Test(arguments: ["duplicate", "restart", "leave", "logout", "reset"])
+    func anOldSliderCannotSeekAnotherPlaybackRequest(change: String) async throws {
+        let root = storage()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (model, source, player, system) = try systemFixture(root: root)
+        let bytes = try testRecording(seconds: 9)
+        source.recording = bytes
+        source.tracks = try edition(size: bytes.count)
+        let track = source.tracks[0]
+        await model.refresh()
+        await model.download([track])
+        await model.play([track, track], at: 0)
+        let old = model.seekControl
+        let work = old.begin()
+        switch change {
+        case "duplicate": await model.step(1)
+        case "restart": await model.play([track], at: 0)
+        case "leave": model.leave()
+        case "logout": await model.disconnect()
+        default:
+            player.simulateFailure()
+            try await waitForCondition { system.handler == nil }
+        }
+        let actual = player.currentItem
+        let before = model.playbackTime.value
+        await work?.value
+        old.commit(3.75)
+        #expect(player.seeks.withLock { $0 }.isEmpty)
+        #expect(player.currentItem === actual)
+        #expect(model.playbackTime.value == before)
+        #expect(old.begin() == nil)
+        if change == "duplicate" || change == "restart" {
+            let current = model.seekControl
+            #expect(current.id != old.id)
+            let pending = current.begin()
+            current.commit(2.5)
+            #expect(pending != nil)
+            let adopted = try #require(player.currentItem)
+            #expect(adopted !== actual)
+            #expect(current.begin() == nil)
+            await pending?.value
+            #expect(player.currentItem === adopted)
+            #expect(player.seeks.withLock { $0 } == [2.5])
+        }
+        await model.disconnect()
+    }
+
+    @Test func draggingAStreamUsesNoLocalPreparationAndKeepsTheDecoder() async throws {
+        let (model, source, player, _) = try systemFixture()
+        await model.refresh()
+        await model.play(source.tracks, at: 0)
+        let item = try #require(player.currentItem)
+        let control = model.seekControl
+        #expect(control.begin() == nil)
+        control.commit(1.75)
+        #expect(player.seeks.withLock { $0 } == [1.75])
+        #expect(player.currentItem === item)
+        #expect(source.requests == ["library", "t-1"])
+        await model.disconnect()
+    }
+
+    @Test(arguments: [true, false])
     func downloadedStartDefersPreciseItemUntilFirstSeek(paused: Bool) async throws {
         let root = storage()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -427,8 +540,8 @@ struct SonoraTests {
         #expect(system.handler == nil)
     }
 
-    @Test(arguments: [true, false])
-    func downloadedSeekCannotReopenARemovedOrReplacedFile(replace: Bool) async throws {
+    @Test(arguments: [true, false], [true, false])
+    func downloadedSeekCannotReopenARemovedOrReplacedFile(replace: Bool, prepared: Bool) async throws {
         let root = storage()
         defer { try? FileManager.default.removeItem(at: root) }
         let (model, source, player, system) = try systemFixture(root: root)
@@ -440,6 +553,10 @@ struct SonoraTests {
         await model.download([track])
         await model.play([track], at: 0)
         let file = try #require(model.localFile(track))
+        if prepared {
+            let work = try #require(model.seekControl.begin())
+            await work.value
+        }
         if replace { try bytes.write(to: file, options: .atomic) }
         else { try FileManager.default.removeItem(at: file) }
         model.seek(2)
@@ -451,7 +568,8 @@ struct SonoraTests {
         await model.disconnect()
     }
 
-    @Test func downloadedSeekKeepsTheRealDecoderPausedThenAdvancesFromTheNewPosition() async throws {
+    @Test(arguments: [true, false])
+    func downloadedSeekKeepsTheRealDecoderPausedThenAdvancesFromTheNewPosition(prepared: Bool) async throws {
         let root = storage()
         defer { try? FileManager.default.removeItem(at: root) }
         let (model, source, player) = try fixture(root: root)
@@ -464,8 +582,13 @@ struct SonoraTests {
         await model.play([track], at: 0)
         try await waitForCondition { player.currentTime().seconds > 0 }
         let initial = try #require(player.currentItem)
+        let control = model.seekControl
+        if prepared {
+            let work = try #require(control.begin())
+            await work.value
+        }
         model.toggle()
-        model.seek(4.5)
+        control.commit(4.5)
         let next = try #require(player.currentItem)
         #expect(initial !== next)
         try await waitForCondition { abs(player.currentTime().seconds - 4.5) < 0.02 }

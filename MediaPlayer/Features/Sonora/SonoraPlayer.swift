@@ -160,6 +160,7 @@ final class SonoraPlayer: ObservableObject {
     private var engineObservations = Set<AnyCancellable>()
     private var isStream = false
     private var sequentialFile: SequentialFLAC?
+    private var seekPreparation: (item: AVPlayerItem, task: Task<Void, Never>)?
     private var wantsPlayback = false
     private var retry: Task<Void, Never>?
     private var attempts = 0
@@ -763,10 +764,17 @@ final class SonoraPlayer: ObservableObject {
         retry = nil
     }
 
+    private func invalidateSeekControl() {
+        requestID = UUID()
+        seekPreparation?.task.cancel()
+        seekPreparation?.item.asset.cancelLoading()
+        seekPreparation = nil
+    }
+
     private func stop(keeping position: TimeInterval = 0) {
         releaseSystemControls()
         cancelPlaybackIntent()
-        requestID = UUID()
+        invalidateSeekControl()
         sequentialFile = nil
         preparation?.cancel()
         preparation = nil
@@ -785,6 +793,7 @@ final class SonoraPlayer: ObservableObject {
         if isPreparing {
             stop(keeping: playbackTime.value)
         } else {
+            invalidateSeekControl()
             cancelPlaybackIntent()
             releaseSystemControls()
             player.pause()
@@ -1098,16 +1107,64 @@ final class SonoraPlayer: ObservableObject {
         }
     }
 
+    // A track ID can repeat in the queue. A drag belongs to one playback request.
+    @MainActor
+    struct SeekControl {
+        let id: UUID
+        fileprivate weak var model: SonoraPlayer?
+
+        private var active: SonoraPlayer? {
+            guard let model, model.requestID == id, model.isSelected,
+                  !model.isPreparing, model.player.currentItem != nil else { return nil }
+            return model
+        }
+
+        @discardableResult
+        func begin() -> Task<Void, Never>? { active?.prepareSeek() }
+
+        func commit(_ seconds: TimeInterval) { active?.seek(seconds) }
+    }
+
+    var seekControl: SeekControl { SeekControl(id: requestID, model: self) }
+
+    private func preciseItemForSeek() -> AVPlayerItem? {
+        guard let sequentialFile, let current, let file = localFile(current),
+              SequentialFLAC(file) == sequentialFile else { return nil }
+        if let item = seekPreparation?.item, item.status != .failed { return item }
+        return try? SonoraClient.downloadedItem(at: file)
+    }
+
+    private func prepareSeek() -> Task<Void, Never>? {
+        if let seekPreparation { return seekPreparation.task }
+        guard let item = preciseItemForSeek() else { return nil }
+        // Loading the audio track's time range does the expensive indexing.
+        // Leave the active item playing until the user releases the slider.
+        let task = Task { [weak self] in
+            do {
+                try Task.checkCancellation()
+                let tracks = try await item.asset.load(.tracks)
+                guard let audio = tracks.first(where: { $0.mediaType == .audio }) else {
+                    throw SonoraFailure.invalidResponse
+                }
+                try Task.checkCancellation()
+                _ = try await audio.load(.timeRange)
+            } catch {
+                // A failed preload must not clear a newer drag or an adopted item.
+                if self?.seekPreparation?.item === item { self?.seekPreparation = nil }
+            }
+        }
+        seekPreparation = (item, task)
+        return task
+    }
+
     func seek(_ seconds: TimeInterval) {
         let position = PlaybackProgress.normalizedTime(seconds, duration: duration)
         let time = CMTime(seconds: position, preferredTimescale: 600)
         var resume = false
-        if position > 0, let sequentialFile {
+        if position > 0, sequentialFile != nil {
             // An estimated offset can decode the wrong FLAC frame. Upgrade once,
             // preserving the same player, control binding and queue occurrence.
-            guard let current, let file = localFile(current),
-                  SequentialFLAC(file) == sequentialFile,
-                  let precise = try? SonoraClient.downloadedItem(at: file) else {
+            guard let precise = preciseItemForSeek() else {
                 stop(keeping: playbackTime.value)
                 errorMessage = "The saved FLAC changed. Select the track again."
                 return
@@ -1115,7 +1172,8 @@ final class SonoraPlayer: ObservableObject {
             resume = wantsPlayback && !isInterrupted && player.timeControlStatus != .paused
             player.pause()
             itemObservations.removeAll()
-            self.sequentialFile = nil
+            sequentialFile = nil
+            seekPreparation = nil
             observe(precise)
             player.replaceCurrentItem(with: precise)
         }

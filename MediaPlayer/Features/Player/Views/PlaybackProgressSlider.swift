@@ -9,6 +9,7 @@ import SwiftUI
 struct PlaybackProgressSlider: View {
     let playbackTime: TimeInterval
     let duration: TimeInterval?
+    let onSeekStart: (() -> Void)?
     let onSeek: (TimeInterval) -> Void
 
     @State private var sliderValue: TimeInterval = 0
@@ -17,10 +18,12 @@ struct PlaybackProgressSlider: View {
     init(
         playbackTime: TimeInterval,
         duration: TimeInterval?,
+        onSeekStart: (() -> Void)? = nil,
         onSeek: @escaping (TimeInterval) -> Void
     ) {
         self.playbackTime = playbackTime
         self.duration = duration
+        self.onSeekStart = onSeekStart
         self.onSeek = onSeek
         _sliderValue = State(
             initialValue: PlaybackProgress.normalizedTime(playbackTime, duration: duration)
@@ -72,7 +75,9 @@ struct PlaybackProgressSlider: View {
     private func handleEditingChanged(_ editing: Bool) {
         isEditing = editing
 
-        if !editing {
+        if editing {
+            onSeekStart?()
+        } else {
             onSeek(sliderValue)
         }
     }

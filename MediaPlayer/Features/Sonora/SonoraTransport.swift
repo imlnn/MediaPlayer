@@ -159,8 +159,9 @@ struct SonoraTransport: View {
     }
 
     private var progress: some View {
-        SonoraProgress(time: model.playbackTime, duration: model.duration, onSeek: model.seek)
-            .id(model.current?.id)
+        let control = model.seekControl
+        return SonoraProgress(time: model.playbackTime, duration: model.duration, control: control)
+            .id(control.id)
             .disabled(model.isPreparing)
     }
 
@@ -287,10 +288,13 @@ private struct SonoraTrackActions: View {
 private struct SonoraProgress: View {
     @ObservedObject var time: PlaybackTimeState
     let duration: TimeInterval?
-    let onSeek: (TimeInterval) -> Void
+    let control: SonoraPlayer.SeekControl
 
     var body: some View {
-        PlaybackProgressSlider(playbackTime: time.value, duration: duration, onSeek: onSeek)
+        PlaybackProgressSlider(
+            playbackTime: time.value, duration: duration,
+            onSeekStart: { control.begin() }, onSeek: control.commit
+        )
 #if os(macOS)
             .controlSize(.small)
 #endif

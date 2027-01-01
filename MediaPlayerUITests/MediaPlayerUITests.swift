@@ -47,6 +47,33 @@ final class MediaPlayerUITests: XCTestCase {
         capture("welcome")
     }
     @MainActor
+    func testSonoraSliderSeeksInBothDirectionsAndStaysPaused() {
+        let app = XCUIApplication()
+        XCUIDevice.shared.orientation = .portrait
+        app.launch()
+        for title in ["Try Offline Demo", "Soundcheck", "Play Album", "Pause", "Open player"] {
+            let button = app.buttons[title].firstMatch
+            XCTAssertTrue(button.waitForExistence(timeout: 8), title)
+            button.tap()
+        }
+        let player = app.scrollViews.containing(.button, identifier: "Close player").firstMatch
+        let slider = player.sliders["Playback position"].firstMatch
+        XCTAssertTrue(slider.waitForExistence(timeout: 5))
+        let play = player.buttons["Play"].firstMatch
+        XCTAssertTrue(play.waitForExistence(timeout: 5))
+        for (target, seconds) in [(0.70, 10...15), (0.25, 2...6)] {
+            slider.adjust(toNormalizedSliderPosition: target)
+            let value = slider.value as? String ?? ""
+            let position = Int(value.split(separator: ":").last ?? "") ?? -1
+            XCTAssertTrue(seconds.contains(position), "Requested \(target), read \(value)")
+            XCTAssertTrue(play.isHittable)
+        }
+        capture("local-seek")
+        play.tap()
+        XCTAssertTrue(player.buttons["Pause"].firstMatch.waitForExistence(timeout: 5))
+    }
+
+    @MainActor
     func testSonoraNowPlayingRotationAndTrackActions() {
         let app = XCUIApplication()
         let device = XCUIDevice.shared
