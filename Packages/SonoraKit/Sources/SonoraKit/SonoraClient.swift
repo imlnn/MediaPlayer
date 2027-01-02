@@ -218,6 +218,13 @@ public actor SonoraClient {
     return try await api("cover/" + track.cover, limit: 8 << 20).data
   }
 
+  // A read from the item's opening block does not pass through api().
+  func checkStreamSession(_ info: StreamInfo) throws {
+    try Task.checkCancellation()
+    let current = try requiredSession()
+    guard current.id == info.sessionID else { throw CancellationError() }
+  }
+
   public func streamInfo(for track: Track) async throws -> StreamInfo {
     guard Self.validID(track.id) else { throw SonoraError.invalidRequest }
     let sessionID = try requiredSession().id

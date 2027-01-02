@@ -361,7 +361,7 @@ extension DownloadTests {
     let track = try testTrack(size: bytes.count, seconds: 179)
     let item = try await client.startingItem(for: track)
     let prepared = await transport.requests
-    XCTAssertEqual(prepared, ["HEAD", "bytes=0-41"])
+    XCTAssertEqual(prepared, ["HEAD", "bytes=0-524287"])
     XCTAssertEqual(item.forwardPlaybackEndTime, CMTime(value: 180 * 48_000, timescale: 48_000))
     let player = AVPlayer()
     player.isMuted = true
@@ -426,7 +426,7 @@ extension DownloadTests {
     do { _ = try await task.value; XCTFail("Cancelled preparation returned a player item") }
     catch is CancellationError {}
     let requests = await blocked.requests
-    XCTAssertEqual(requests, ["HEAD", "bytes=0-41"])
+    XCTAssertEqual(requests, ["HEAD", "bytes=0-99"])
   }
 
   @MainActor func testStreamStartCannotUseAnotherSessionWhenUpgradingToPreciseTiming() async throws {
@@ -473,7 +473,7 @@ extension DownloadTests {
       XCTAssertFalse(item.forwardPlaybackEndTime.isValid)
       XCTAssertNil(SonoraClient.preciseStreamItem(replacing: item))
       let sent = await server.requests
-      XCTAssertEqual(sent, variant == "short" ? ["HEAD"] : ["HEAD", "bytes=0-41"])
+      XCTAssertEqual(sent, variant == "short" ? ["HEAD"] : ["HEAD", "bytes=0-\(min(bytes.count, 512 * 1024) - 1)"])
     }
   }
 }
@@ -713,7 +713,7 @@ extension DownloadTests {
     let replacement = try await saved.item(for: track, fromStart: false)
     let zero = try await beginning.item(for: track, fromStart: true)
     let calls = await server.calls
-    XCTAssertEqual(calls, ["HEAD"] + Array(repeating: "bytes=0-41", count: 4))
+    XCTAssertEqual(calls, ["HEAD", "bytes=0-\(min(data.count, 512 * 1024) - 1)"] + Array(repeating: "bytes=0-41", count: 3))
     XCTAssertEqual(zero.forwardPlaybackEndTime.seconds, 24, accuracy: 0.001)
     XCTAssertFalse(replacement === precise)
     XCTAssertNil(SonoraClient.preciseStreamItem(replacing: replacement))
@@ -781,5 +781,113 @@ extension DownloadTests {
     } catch { XCTAssertTrue(error is CancellationError) }
     let sent = await server.calls
     XCTAssertEqual(sent, cancelled)
+  }
+}
+
+private actor SingleOpening: Transport {
+  let server: Ranges
+  private(set) var requests = [String]()
+  private var receivedOpening = false
+  let truncate: Bool
+
+  init(_ data: Data, truncate: Bool = false) {
+    server = Ranges(data, change: false, seeking: true)
+    self.truncate = truncate
+  }
+
+  func send(_ request: URLRequest, limit: Int) async throws -> Reply {
+    let range = request.value(forHTTPHeaderField: "Range")
+    requests.append(range ?? "HEAD")
+    if let range {
+      let start = try XCTUnwrap(Int(range.dropFirst(6).prefix { $0 != "-" }))
+      if start < 512 * 1024 {
+        guard !receivedOpening else { throw SonoraError.invalidRange }
+        receivedOpening = true
+      }
+    }
+    let reply = try await server.send(request, limit: limit)
+    if truncate, reply.data.count > 42 {
+      return Reply(data: Data(reply.data.prefix(42)), http: reply.http)
+    }
+    return reply
+  }
+}
+
+extension DownloadTests {
+  @MainActor func testOpeningBlockStartsWithoutReadingTheSameBytesTwice() async throws {
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".flac")
+    defer { try? FileManager.default.removeItem(at: url) }
+    try writeFLAC(to: url, seconds: 60)
+    let data = try Data(contentsOf: url)
+    XCTAssertGreaterThan(data.count, 1 << 20)
+    let server = SingleOpening(data)
+    let client = SonoraClient(transport: server, store: TestSession())
+    let item = try await client.startingItem(for: testTrack(size: data.count, seconds: 60))
+    let player = AVPlayer()
+    player.isMuted = true
+    player.automaticallyWaitsToMinimizeStalling = false
+    item.preferredForwardBufferDuration = 6
+    player.replaceCurrentItem(with: item)
+    defer { player.pause(); player.replaceCurrentItem(with: nil) }
+    player.play()
+    let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+    while ContinuousClock.now < deadline, item.status != .failed {
+      if player.currentTime().seconds > 0.1, await server.requests.count > 2 { break }
+      try await Task.sleep(for: .milliseconds(20))
+    }
+    let calls = await server.requests
+    XCTAssertEqual(Array(calls.prefix(3)), ["HEAD", "bytes=0-524287", "bytes=524288-1048575"])
+    XCTAssertGreaterThan(player.currentTime().seconds, 0.1)
+    XCTAssertEqual(item.status, .readyToPlay)
+  }
+
+  @MainActor func testOpeningBlockAloneDecodesTheFirstSecondOfAShortTrack() async throws {
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".flac")
+    defer { try? FileManager.default.removeItem(at: url) }
+    try writeFLAC(to: url, seconds: 6)
+    let data = try Data(contentsOf: url)
+    XCTAssertLessThan(data.count, 512 * 1024)
+    let server = SingleOpening(data)
+    let client = SonoraClient(transport: server, store: TestSession())
+    let item = try await client.startingItem(for: testTrack(size: data.count, seconds: 6))
+    let saved = try SonoraClient.downloadedItem(at: url)
+    let expected = try await decode(saved.asset, second: 0)
+    XCTAssertTrue(expected.contains { $0 != 0 })
+    let actual = try await decode(item.asset, second: 0)
+    XCTAssertTrue(actual == expected)
+    let calls = await server.requests
+    XCTAssertEqual(calls, ["HEAD", "bytes=0-\(data.count - 1)"])
+  }
+
+  @MainActor func testOpeningBlockRefusesLogoutExpiryAndAReplacementSession() async throws {
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".flac")
+    defer { try? FileManager.default.removeItem(at: url) }
+    try writeFLAC(to: url, seconds: 6)
+    let data = try Data(contentsOf: url)
+    for replacement: Session? in [nil, Session(token: "expired", expires: .distantPast),
+                                 Session(token: "other", expires: .distantFuture)] {
+      let server = StartupTransport(data)
+      let store = StartupStore()
+      let client = SonoraClient(transport: server, store: store)
+      let item = try await client.startingItem(for: testTrack(size: data.count, seconds: 6))
+      store.save(replacement)
+      do {
+        _ = try await item.asset.loadTracks(withMediaType: .audio)
+        XCTFail("A prior session's buffered audio was still available")
+      } catch { }
+      let calls = await server.requests
+      XCTAssertEqual(calls, ["HEAD", "bytes=0-\(data.count - 1)"])
+    }
+  }
+
+  @MainActor func testOpeningBlockRejectsTruncationEvenWithACompleteHeader() async throws {
+    let server = SingleOpening(Data(repeating: 1, count: 100), truncate: true)
+    let client = SonoraClient(transport: server, store: TestSession())
+    do {
+      _ = try await client.startingItem(for: testTrack(size: 100))
+      XCTFail("The opening response was truncated to only the header")
+    } catch { XCTAssertEqual(error as? SonoraError, .invalidResponse) }
+    let calls = await server.requests
+    XCTAssertEqual(calls, ["HEAD", "bytes=0-99"])
   }
 }

@@ -25,9 +25,11 @@ extension SonoraClient {
   @MainActor public func startingItem(for track: Track) async throws -> AVPlayerItem {
     let info = try await streamInfo(for: track)
     guard info.size >= 42 else { return streamItem(info) }
-    let header = try await read(0..<42, from: info)
+    // AVFoundation probes the first bytes before requesting audio from zero.
+    // Use one verified response for STREAMINFO, the probe and the first frames.
+    let opening = try await read(0..<min(info.size, StreamLoader.blockSize), from: info)
     try Task.checkCancellation()
-    return streamItem(info, end: Self.flacDuration(from: header))
+    return streamItem(info, end: Self.flacDuration(from: opening), opening: opening)
   }
 
   /// Keep this value across automatic retries instead of retaining a failed item.
@@ -80,8 +82,10 @@ extension SonoraClient {
     return CMTime(value: samples, timescale: rate)
   }
 
-  @MainActor private func streamItem(_ info: StreamInfo, end: CMTime? = nil) -> AVPlayerItem {
-    let loader = StreamLoader(client: self, info: info, duration: end)
+  @MainActor private func streamItem(
+    _ info: StreamInfo, end: CMTime? = nil, opening: Data = Data()
+  ) -> AVPlayerItem {
+    let loader = StreamLoader(client: self, info: info, duration: end, opening: opening)
     let url = URL(string: "sonorakit://audio/\(UUID().uuidString).flac")!
     let asset = end == nil ? Self.audioAsset(url) : AVURLAsset(url: url)
     asset.resourceLoader.setDelegate(loader, queue: loader.queue)
@@ -108,12 +112,14 @@ private final class StreamLoader: NSObject, AVAssetResourceLoaderDelegate, @unch
   }
   let client: SonoraClient
   let info: StreamInfo
-  private static let blockSize: Int64 = 512 * 1024
+  static let blockSize: Int64 = 512 * 1024
+  private let opening: Data
   private let blockInterval: Duration?
   var sequential: Bool { blockInterval != nil }
   private var jobs: [ObjectIdentifier: Pending] = [:]
 
-  init(client: SonoraClient, info: StreamInfo, duration: CMTime?) {
+  init(client: SonoraClient, info: StreamInfo, duration: CMTime?, opening: Data) {
+    self.opening = opening
     self.client = client
     self.info = info
     // Allow at least 2.5 MiB/s and four times the average recording rate.
@@ -159,7 +165,9 @@ private final class StreamLoader: NSObject, AVAssetResourceLoaderDelegate, @unch
 
     let id = ObjectIdentifier(request)
     let token = UUID()
-    let next = offset + min(Self.blockSize, end - offset)
+    // Split a request crossing the opening block at its exact boundary.
+    let cached = offset < opening.count
+    let next = cached ? min(Int64(opening.count), end) : offset + min(Self.blockSize, end - offset)
     // AVPlayer can cancel its open-ended probe and reopen at 1 MiB. Give it
     // two blocks immediately, then let network time count toward each interval.
     var nextDeadline: ContinuousClock.Instant?
@@ -168,12 +176,18 @@ private final class StreamLoader: NSObject, AVAssetResourceLoaderDelegate, @unch
       let start = max(notBefore ?? .now, .now)
       nextDeadline = start.advanced(by: blockInterval)
     }
-    let task = Task { [weak self, client, info, queue, nextDeadline] in
+    let task = Task { [weak self, client, info, queue, nextDeadline, opening] in
       let result: Result<Data, Error>
       do {
         if let notBefore, notBefore > .now { try await Task.sleep(until: notBefore, clock: .continuous) }
         try Task.checkCancellation()
-        result = .success(try await client.read(offset..<next, from: info, forPlayback: true))
+        if cached {
+          try await client.checkStreamSession(info)
+          let start = opening.startIndex + Int(offset)
+          result = .success(opening[start..<(start + Int(next - offset))])
+        } else {
+          result = .success(try await client.read(offset..<next, from: info, forPlayback: true))
+        }
       } catch {
         result = .failure(error)
       }
