@@ -227,7 +227,7 @@ private final class FakeMusicSource: SonoraSource {
         if rejectLibrary { throw SonoraFailure.signInRequired }
         return limited ? Array(tracks.dropFirst()) : tracks
     }
-    func prepare(_ track: SonoraTrack) async throws -> AVPlayerItem {
+    func prepare(_ track: SonoraTrack, fromStart: Bool = true) async throws -> AVPlayerItem {
         requests.append(track.id)
         try checkRequest()
         if failStarts > 0 {
@@ -481,6 +481,36 @@ struct SonoraTests {
             #expect(player.currentItem === adopted)
             #expect(player.seeks.withLock { $0 } == [2.5])
         }
+        await model.disconnect()
+    }
+
+    @Test(arguments: [true, false])
+    func streamStartsSequentiallyAndSwitchesToExactTimingOnlyForANonzeroSeek(paused: Bool) async throws {
+        let (model, _, player, _) = try systemFixture()
+        await model.tryDemo()
+        let song = try #require(model.catalog.first)
+        model.isSelected = true
+        await model.play([song, song], at: 1)
+        let first = try #require(player.currentItem)
+        #expect(first.forwardPlaybackEndTime == CMTime(seconds: 18, preferredTimescale: 48_000))
+        #expect(model.duration == 18)
+        #expect(first.preferredForwardBufferDuration == 6)
+        if paused { model.toggle() }
+        let slider = model.seekControl
+        #expect(slider.begin() == nil)
+        slider.commit(0)
+        #expect(player.currentItem === first)
+        slider.commit(8.25)
+        let exact = try #require(player.currentItem)
+        #expect(exact !== first)
+        #expect(exact.preferredForwardBufferDuration == 6)
+        #expect(player.rate == (paused ? 0 : 1))
+        #expect(try await exact.asset.load(.providesPreciseDurationAndTiming))
+        await model.finished(first)
+        slider.commit(2.5)
+        #expect(player.currentItem === exact)
+        #expect(player.seeks.withLock { $0 } == [0, 8.25, 2.5])
+        #expect(model.queue?.current.id == 1)
         await model.disconnect()
     }
 

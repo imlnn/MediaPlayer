@@ -26,18 +26,12 @@ private struct SequentialFLAC: Equatable {
               let date = info[.modificationDate] as? Date,
               let handle = try? FileHandle(forReadingFrom: file) else { return nil }
         defer { try? handle.close() }
-        // RFC 9639 §8.2. STREAMINFO is the first block and has 34 bytes.
-        guard let header = try? handle.read(upToCount: 42), header.count == 42,
-              header.prefix(4).elementsEqual("fLaC".utf8), header[4] & 0x7f == 0,
-              header[5...7].elementsEqual([0, 0, 34]) else { return nil }
-        let packed = header[18..<26].reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
-        let rate = Int32(packed >> 44)
-        let samples = Int64(packed & ((1 << 36) - 1))
-        guard rate > 0, samples > 0 else { return nil }
+        guard let header = try? handle.read(upToCount: 42),
+              let duration = SonoraClient.flacDuration(from: header) else { return nil }
         url = file
         fileNumber = number.uint64Value
         modified = date
-        end = CMTime(value: samples, timescale: rate)
+        end = duration
     }
 }
 
@@ -51,7 +45,7 @@ protocol SonoraSource {
     func signIn(window: ASPresentationAnchor, beforeCommit: @MainActor @Sendable () async throws -> Void) async throws
     func library() async throws -> [SonoraTrack]
     func artwork(_ track: SonoraTrack) async throws -> Data?
-    func prepare(_ track: SonoraTrack) async throws -> AVPlayerItem
+    func prepare(_ track: SonoraTrack, fromStart: Bool) async throws -> AVPlayerItem
     func logout() async throws
 }
 
@@ -89,7 +83,10 @@ private final class LiveSonoraSource: SonoraSource {
     }
     func library() async throws -> [SonoraTrack] { try await client.library() }
     func artwork(_ track: SonoraTrack) async throws -> Data? { try await client.cover(for: track) }
-    func prepare(_ track: SonoraTrack) async throws -> AVPlayerItem { try await client.playerItem(for: track) }
+    func prepare(_ track: SonoraTrack, fromStart: Bool = true) async throws -> AVPlayerItem {
+        if fromStart { return try await client.startingItem(for: track) }
+        return try await client.playerItem(for: track)
+    }
     func logout() async throws { try await client.logout() }
 }
 
@@ -410,6 +407,9 @@ final class SonoraPlayer: ObservableObject {
 
     var duration: TimeInterval? {
         if let sequentialFile { return sequentialFile.end.seconds }
+        if isStream, let end = player.currentItem?.forwardPlaybackEndTime.seconds, end.isFinite, end > 0 {
+            return end
+        }
         if let value = player.currentItem?.duration.seconds, value.isFinite && value > 0 { return value }
         guard let seconds = current?.seconds, seconds > 0 else { return nil }
         return Double(seconds)
@@ -830,7 +830,7 @@ final class SonoraPlayer: ObservableObject {
             if let file { return try SonoraClient.downloadedItem(at: file) }
             guard connected else { throw SonoraFailure.offline }
             try await checkLocalSession()
-            return try await source.prepare(current)
+            return try await source.prepare(current, fromStart: position == 0)
         }
         preparation = task
         do {
@@ -1161,14 +1161,21 @@ final class SonoraPlayer: ObservableObject {
         let position = PlaybackProgress.normalizedTime(seconds, duration: duration)
         let time = CMTime(seconds: position, preferredTimescale: 600)
         var resume = false
+        // A sequential reader is only safe at zero. Switch once, keeping the
+        // same player, control binding, queue occurrence and stream version.
+        var precise: AVPlayerItem?
         if position > 0, sequentialFile != nil {
-            // An estimated offset can decode the wrong FLAC frame. Upgrade once,
-            // preserving the same player, control binding and queue occurrence.
-            guard let precise = preciseItemForSeek() else {
+            precise = preciseItemForSeek()
+            guard precise != nil else {
                 stop(keeping: playbackTime.value)
                 errorMessage = "The saved FLAC changed. Select the track again."
                 return
             }
+        } else if position > 0, isStream, let item = player.currentItem {
+            precise = SonoraClient.preciseStreamItem(replacing: item)
+            precise?.preferredForwardBufferDuration = 6
+        }
+        if let precise {
             resume = wantsPlayback && !isInterrupted && player.timeControlStatus != .paused
             player.pause()
             itemObservations.removeAll()

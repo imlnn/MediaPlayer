@@ -17,15 +17,56 @@ extension SonoraClient {
   /// Creates a streaming item. The app owns the player and audio session.
   @MainActor public func playerItem(for track: Track) async throws -> AVPlayerItem {
     let info = try await streamInfo(for: track)
-    let loader = StreamLoader(client: self, info: info)
-    let asset = Self.audioAsset(URL(string: "sonorakit://audio/\(UUID().uuidString).flac")!)
+    return streamItem(info)
+  }
+
+  /// Open at zero without indexing the full recording. Before the first nonzero
+  /// seek, replace this item with preciseStreamItem(replacing:) if available.
+  @MainActor public func startingItem(for track: Track) async throws -> AVPlayerItem {
+    let info = try await streamInfo(for: track)
+    guard info.size >= 42 else { return streamItem(info) }
+    let header = try await read(0..<42, from: info)
+    try Task.checkCancellation()
+    return streamItem(info, end: Self.flacDuration(from: header))
+  }
+
+  /// Return an exact reader pinned to the original session and file version.
+  /// Already precise items, local files and unrelated assets need no replacement.
+  @MainActor public static func preciseStreamItem(replacing item: AVPlayerItem) -> AVPlayerItem? {
+    guard let asset = item.asset as? AVURLAsset,
+      let source = asset.resourceLoader.delegate as? StreamLoader, source.sequential
+    else { return nil }
+    return source.client.streamItem(source.info)
+  }
+
+  /// The first 42 bytes of a native FLAC contain its STREAMINFO block (RFC 9639 §8.2).
+  /// Missing length or unrecognized headers require the precise decoder.
+  public static func flacDuration(from data: Data) -> CMTime? {
+    guard data.count >= 42 else { return nil }
+    let header = data.prefix(42)
+    let start = header.startIndex
+    guard header.prefix(4).elementsEqual("fLaC".utf8), header[start + 4] & 0x7f == 0,
+      header[(start + 5)..<(start + 8)].elementsEqual([0, 0, 34]) else { return nil }
+    let packed = header[(start + 18)..<(start + 26)].reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
+    let rate = Int32(packed >> 44)
+    let samples = Int64(packed & ((1 << 36) - 1))
+    guard rate > 0, samples > 0 else { return nil }
+    return CMTime(value: samples, timescale: rate)
+  }
+
+  @MainActor private func streamItem(_ info: StreamInfo, end: CMTime? = nil) -> AVPlayerItem {
+    let loader = StreamLoader(client: self, info: info, duration: end)
+    let url = URL(string: "sonorakit://audio/\(UUID().uuidString).flac")!
+    let asset = end == nil ? Self.audioAsset(url) : AVURLAsset(url: url)
     asset.resourceLoader.setDelegate(loader, queue: loader.queue)
     // AVAssetResourceLoader holds its delegate weakly. Tie the delegate's
     // lifetime to the asset even if another AVPlayerItem reuses the asset.
     objc_setAssociatedObject(
       asset, Unmanaged.passUnretained(loader).toOpaque(), loader, .OBJC_ASSOCIATION_RETAIN_NONATOMIC
     )
-    return AVPlayerItem(asset: asset)
+    let item = AVPlayerItem(asset: asset)
+    if let end { item.forwardPlaybackEndTime = end }
+    return item
   }
 }
 
@@ -41,11 +82,18 @@ private final class StreamLoader: NSObject, AVAssetResourceLoaderDelegate, @unch
   }
   let client: SonoraClient
   let info: StreamInfo
+  private static let blockSize: Int64 = 512 * 1024
+  private let blockInterval: Duration?
+  var sequential: Bool { blockInterval != nil }
   private var jobs: [ObjectIdentifier: Pending] = [:]
 
-  init(client: SonoraClient, info: StreamInfo) {
+  init(client: SonoraClient, info: StreamInfo, duration: CMTime?) {
     self.client = client
     self.info = info
+    // Allow at least 2.5 MiB/s and four times the average recording rate.
+    blockInterval = duration.map {
+      .seconds(min(0.2, $0.seconds * Double(Self.blockSize) / Double(info.size) / 4))
+    }
   }
 
   func resourceLoader(
@@ -72,7 +120,10 @@ private final class StreamLoader: NSObject, AVAssetResourceLoaderDelegate, @unch
     return true
   }
 
-  private func read(_ request: AVAssetResourceLoadingRequest, offset: Int64, end: Int64) {
+  private func read(
+    _ request: AVAssetResourceLoadingRequest, offset: Int64, end: Int64,
+    notBefore: ContinuousClock.Instant? = nil
+  ) {
     dispatchPrecondition(condition: .onQueue(queue))
     guard !request.isCancelled else { return }
     guard offset < end else {
@@ -82,10 +133,19 @@ private final class StreamLoader: NSObject, AVAssetResourceLoaderDelegate, @unch
 
     let id = ObjectIdentifier(request)
     let token = UUID()
-    let next = offset + min(512 * 1024, end - offset)
-    let task = Task { [weak self, client, info, queue] in
+    let next = offset + min(Self.blockSize, end - offset)
+    // AVPlayer can cancel its open-ended probe and reopen at 1 MiB. Give it
+    // two blocks immediately, then let network time count toward each interval.
+    var nextDeadline: ContinuousClock.Instant?
+    if let blockInterval, let bytes = request.dataRequest,
+      bytes.requestsAllDataToEndOfResource, offset > bytes.requestedOffset {
+      let start = max(notBefore ?? .now, .now)
+      nextDeadline = start.advanced(by: blockInterval)
+    }
+    let task = Task { [weak self, client, info, queue, nextDeadline] in
       let result: Result<Data, Error>
       do {
+        if let notBefore, notBefore > .now { try await Task.sleep(until: notBefore, clock: .continuous) }
         try Task.checkCancellation()
         result = .success(try await client.read(offset..<next, from: info))
       } catch {
@@ -99,7 +159,7 @@ private final class StreamLoader: NSObject, AVAssetResourceLoaderDelegate, @unch
         switch result {
         case .success(let block):
           job.request.dataRequest?.respond(with: block)
-          self.read(job.request, offset: next, end: end)
+          self.read(job.request, offset: next, end: end, notBefore: nextDeadline)
         case .failure(let error):
           job.request.finishLoading(with: error)
         }
