@@ -194,6 +194,7 @@ private final class FakeMusicSource: SonoraSource {
     var streamRejection: SonoraFailure?
     var simulatedStream = false
     var failStarts = 0
+    var demoStream: SonoraClient?
     var useBuffer = false
 
     func hasSession() async throws -> Bool {
@@ -233,6 +234,10 @@ private final class FakeMusicSource: SonoraSource {
         if failStarts > 0 {
             failStarts -= 1
             throw URLError(.notConnectedToInternet)
+        }
+        if let demoStream {
+            if fromStart { return try await demoStream.startingItem(for: track) }
+            return try await demoStream.playerItem(for: track)
         }
         if useBuffer {
             let asset = AVMutableComposition()
@@ -346,6 +351,56 @@ struct SonoraTests {
         try await Task.sleep(for: .milliseconds(600))
         #expect(engine.rate == 0)
         #expect(source.requests == ["library", "t-1"])
+    }
+
+    @Test(arguments: ["resume", "seek", "pause", "disconnect"])
+    func automaticStreamReopenKeepsTheOriginalClientAndCheckpoint(action: String) async throws {
+        let (model, source, engine, system) = try systemFixture()
+        let client = try SonoraDemo.makeClient()
+        source.tracks = try await client.library()
+        source.demoStream = client
+        let track = try #require(source.tracks.first)
+        await model.refresh()
+        await model.play([track, track], at: 1)
+        if action == "seek" { model.seek(7.25) }
+        let old = try #require(engine.currentItem)
+        engine.clock.withLock { $0 = 7.25 }
+        try await waitForCondition { model.playbackTime.value == 7.25 }
+        // A fresh start would pick a different login for the very same song.
+        source.demoStream = try SonoraDemo.makeClient()
+        NotificationCenter.default.post(name: .AVPlayerItemFailedToPlayToEndTime, object: old,
+            userInfo: [AVPlayerItemFailedToPlayToEndTimeErrorKey: URLError(.notConnectedToInternet)])
+        try await waitForCondition { model.isBuffering }
+        if action == "pause" {
+            let handler = try #require(system.handler)
+            await handler(.pause)
+        }
+        if action == "disconnect" { await model.disconnect() }
+        if action == "pause" || action == "disconnect" {
+            try await Task.sleep(for: .milliseconds(850))
+            #expect(engine.rate == 0)
+            #expect(engine.currentItem == nil)
+        } else {
+            for _ in 0..<120 where engine.currentItem === old || engine.currentItem == nil {
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            let restored = try #require(engine.currentItem)
+            #expect(restored !== old)
+            #expect(restored.preferredForwardBufferDuration == 6)
+            #expect(try await restored.asset.load(.providesPreciseDurationAndTiming))
+            // The test clock is already at 7.25 s. AVFoundation can still be
+            // filling the new item's ranges when its timing metadata is ready.
+            for _ in 0..<120 where model.isBuffering {
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            #expect(!model.isBuffering)
+            #expect(engine.rate == 1)
+            #expect(engine.seeks.withLock { $0.last } == 7.25)
+            #expect(model.queue?.current.id == 1)
+            #expect(model.errorMessage == nil)
+        }
+        #expect(source.requests == ["library", track.id])
+        await model.disconnect()
     }
 
     @Test func droppedConnectionReopensTheSameOccurrenceAtTheLastSecond() async throws {

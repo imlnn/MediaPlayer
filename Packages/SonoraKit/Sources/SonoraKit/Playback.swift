@@ -30,12 +30,38 @@ extension SonoraClient {
     return streamItem(info, end: Self.flacDuration(from: header))
   }
 
+  /// Keep this value across automatic retries instead of retaining a failed item.
+  /// It pins the original stream version and session, including after a seek.
+  public struct StreamRecovery: Sendable {
+    private let client: SonoraClient
+    private let info: StreamInfo
+
+    /// Local and unrelated items have no Sonora stream to reopen.
+    @MainActor public init?(item: AVPlayerItem) {
+      guard let source = SonoraClient.loader(for: item) else { return nil }
+      client = source.client
+      info = source.info
+    }
+
+    /// Check the original If-Range before handing a replacement to AVPlayer.
+    /// Use fromStart only for a zero checkpoint. Seek after installing an exact item.
+    @MainActor public func item(for track: Track, fromStart: Bool) async throws -> AVPlayerItem {
+      guard track.id == info.id, track.size == info.size else { throw SonoraError.streamChanged }
+      let header = try await client.read(0..<min(info.size, 42), from: info)
+      try Task.checkCancellation()
+      let end = fromStart ? SonoraClient.flacDuration(from: header) : nil
+      return client.streamItem(info, end: end)
+    }
+  }
+
+  @MainActor private static func loader(for item: AVPlayerItem) -> StreamLoader? {
+    (item.asset as? AVURLAsset)?.resourceLoader.delegate as? StreamLoader
+  }
+
   /// Return an exact reader pinned to the original session and file version.
   /// Already precise items, local files and unrelated assets need no replacement.
   @MainActor public static func preciseStreamItem(replacing item: AVPlayerItem) -> AVPlayerItem? {
-    guard let asset = item.asset as? AVURLAsset,
-      let source = asset.resourceLoader.delegate as? StreamLoader, source.sequential
-    else { return nil }
+    guard let source = loader(for: item), source.sequential else { return nil }
     return source.client.streamItem(source.info)
   }
 

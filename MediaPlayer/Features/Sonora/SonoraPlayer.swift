@@ -801,7 +801,10 @@ final class SonoraPlayer: ObservableObject {
         isSelected = false
     }
 
-    private func prepareCurrent(at position: TimeInterval = 0, attempt: Int = 0) async {
+    private func prepareCurrent(
+        at position: TimeInterval = 0, attempt: Int = 0,
+        recovery: SonoraClient.StreamRecovery? = nil
+    ) async {
         guard isSelected, hasLibrary, let current else { return }
 #if DEBUG
         let started = ContinuousClock.now
@@ -830,6 +833,9 @@ final class SonoraPlayer: ObservableObject {
             if let file { return try SonoraClient.downloadedItem(at: file) }
             guard connected else { throw SonoraFailure.offline }
             try await checkLocalSession()
+            if let recovery {
+                return try await recovery.item(for: current, fromStart: position == 0)
+            }
             return try await source.prepare(current, fromStart: position == 0)
         }
         preparation = task
@@ -858,7 +864,7 @@ final class SonoraPlayer: ObservableObject {
             isPreparing = false
             isBuffering = false
             if isStream, connected, Self.transient(error) {
-                reconnect()
+                reconnect(using: recovery)
             } else {
                 cancelPlaybackIntent()
                 report(error)
@@ -916,8 +922,11 @@ final class SonoraPlayer: ObservableObject {
         nowPlaying?.update()
     }
 
-    private func reconnect() {
+    private func reconnect(using recovery: SonoraClient.StreamRecovery? = nil) {
         guard isSelected, wantsPlayback, !isInterrupted, retry == nil else { return }
+        // The next preparation removes the old item. Keep its stream identity
+        // through subsequent retries, including failures before item creation.
+        let original = recovery ?? player.currentItem.flatMap { SonoraClient.StreamRecovery(item: $0) }
         // Keep the command binding live so Pause can cancel the backoff.
         player.pause()
         itemObservations.removeAll()
@@ -931,7 +940,7 @@ final class SonoraPlayer: ObservableObject {
             do { try await Task.sleep(for: .seconds(delay)) } catch { return }
             guard let self, self.requestID == request, self.isSelected, self.wantsPlayback else { return }
             self.retry = nil
-            await self.prepareCurrent(at: self.playbackTime.value, attempt: self.attempts + 1)
+            await self.prepareCurrent(at: self.playbackTime.value, attempt: self.attempts + 1, recovery: original)
         }
     }
 

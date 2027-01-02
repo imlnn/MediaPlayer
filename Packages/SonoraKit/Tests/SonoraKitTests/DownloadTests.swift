@@ -660,3 +660,126 @@ extension DownloadTests {
     }
   }
 }
+
+private actor ReopenTransport: Transport {
+  enum Mode { case original, lost, replaced, ignoredRange, forbidden, delay }
+  let source: Ranges
+  private var mode = Mode.original
+  private(set) var calls: [String] = []
+  init(_ data: Data) { source = Ranges(data, change: false, seeking: true) }
+  func set(_ value: Mode) { mode = value }
+
+  func send(_ request: URLRequest, limit: Int) async throws -> Reply {
+    let range = request.value(forHTTPHeaderField: "Range") ?? "HEAD"
+    calls.append(range)
+    if mode == .lost { throw URLError(.notConnectedToInternet) }
+    if mode == .delay { try await Task.sleep(for: .seconds(15)) }
+    if range != "HEAD" {
+      XCTAssertEqual(request.value(forHTTPHeaderField: "If-Range"), "\"v1\"")
+    }
+    let reply = try await source.send(request, limit: limit)
+    if mode == .original { return reply }
+    var headers = reply.http.allHeaderFields as? [String:String] ?? [:]
+    if mode == .replaced {
+      headers = headers.filter { $0.key.lowercased() != "etag" }
+      headers["ETag"] = "\"v2\""
+    }
+    let code = mode == .forbidden ? 403 : (mode == .ignoredRange ? 200 : reply.http.statusCode)
+    let response = try XCTUnwrap(HTTPURLResponse(
+      url: XCTUnwrap(request.url), statusCode: code, httpVersion: nil, headerFields: headers))
+    return Reply(data: reply.data, http: response)
+  }
+}
+
+extension DownloadTests {
+  @MainActor func testReopenKeepsTheOriginalFileAndExactPositionAfterAnotherOutage() async throws {
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".flac")
+    defer { try? FileManager.default.removeItem(at: url) }
+    try writeFLAC(to: url)
+    let data = try Data(contentsOf: url)
+    let server = ReopenTransport(data)
+    let client = SonoraClient(transport: server, store: TestSession())
+    let track = try testTrack(size: data.count)
+    let first = try await client.startingItem(for: track)
+    let precise = try XCTUnwrap(SonoraClient.preciseStreamItem(replacing: first))
+    let saved = try XCTUnwrap(SonoraClient.StreamRecovery(item: precise))
+    let beginning = try XCTUnwrap(SonoraClient.StreamRecovery(item: first))
+    await server.set(.lost)
+    do {
+      _ = try await saved.item(for: track, fromStart: false)
+      XCTFail("An offline session returned an unverified item")
+    } catch { XCTAssertEqual((error as? URLError)?.code, .notConnectedToInternet) }
+    await server.set(.original)
+    let replacement = try await saved.item(for: track, fromStart: false)
+    let zero = try await beginning.item(for: track, fromStart: true)
+    let calls = await server.calls
+    XCTAssertEqual(calls, ["HEAD"] + Array(repeating: "bytes=0-41", count: 4))
+    XCTAssertEqual(zero.forwardPlaybackEndTime.seconds, 24, accuracy: 0.001)
+    XCTAssertFalse(replacement === precise)
+    XCTAssertNil(SonoraClient.preciseStreamItem(replacing: replacement))
+    let local = try SonoraClient.downloadedItem(at: url)
+    XCTAssertNil(SonoraClient.StreamRecovery(item: local))
+    let actual = try await decode(replacement.asset, second: 12)
+    let expected = try await decode(local.asset, second: 12)
+    XCTAssertTrue(actual == expected)
+  }
+
+  @MainActor func testReopenStopsAtReplacedFileIgnoredRangeAndRevocation() async throws {
+    let data = Data(repeating: 1, count: 100)
+    for (mode, expected) in [(ReopenTransport.Mode.replaced, SonoraError.streamChanged),
+                             (.ignoredRange, .streamChanged), (.forbidden, .forbidden)] {
+      let server = ReopenTransport(data)
+      let client = SonoraClient(transport: server, store: StartupStore())
+      let track = try testTrack(size: data.count)
+      let original = try await client.playerItem(for: track)
+      let saved = try XCTUnwrap(SonoraClient.StreamRecovery(item: original))
+      await server.set(mode)
+      do {
+        _ = try await saved.item(for: track, fromStart: false)
+        XCTFail("An unverified or replaced recording was accepted")
+      } catch { XCTAssertEqual(error as? SonoraError, expected) }
+      let calls = await server.calls
+      XCTAssertEqual(calls, ["HEAD", "bytes=0-41"])
+    }
+  }
+
+  @MainActor func testReopenCannotChangeAccountsOrTracksAndHonorsCancellation() async throws {
+    let data = Data(repeating: 1, count: 100)
+    let store = StartupStore()
+    let server = ReopenTransport(data)
+    let client = SonoraClient(transport: server, store: store)
+    let track = try testTrack(size: data.count)
+    let original = try await client.playerItem(for: track)
+    let saved = try XCTUnwrap(SonoraClient.StreamRecovery(item: original))
+    var row = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(track)) as? [String:Any])
+    row["id"] = "another"
+    let other = try JSONDecoder().decode(Track.self, from: JSONSerialization.data(withJSONObject: row))
+    for wrong in [other, try testTrack(size: data.count + 1)] {
+      do {
+        _ = try await saved.item(for: wrong, fromStart: false)
+        XCTFail("A different track was accepted")
+      } catch { XCTAssertEqual(error as? SonoraError, .streamChanged) }
+    }
+    let before = await server.calls
+    XCTAssertEqual(before, ["HEAD"])
+    await server.set(.delay)
+    let task = Task { try await saved.item(for: track, fromStart: false) }
+    for _ in 0..<100 {
+      if await server.calls.count > before.count { break }
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    task.cancel()
+    do { _ = try await task.value; XCTFail("Cancelled recovery returned an item") }
+    catch { XCTAssertTrue(error is CancellationError) }
+    let cancelled = await server.calls
+    XCTAssertEqual(cancelled, ["HEAD", "bytes=0-41"])
+    await server.set(.original)
+    store.save(Session(token: "replacement", expires: .distantFuture))
+    do {
+      _ = try await saved.item(for: track, fromStart: false)
+      XCTFail("A new login reopened an older stream")
+    } catch { XCTAssertTrue(error is CancellationError) }
+    let sent = await server.calls
+    XCTAssertEqual(sent, cancelled)
+  }
+}
