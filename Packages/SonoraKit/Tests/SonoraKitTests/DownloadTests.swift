@@ -533,3 +533,130 @@ extension DownloadTests {
     XCTAssertEqual(later.count, cancelled.count, "The removed stream kept requesting blocks")
   }
 }
+
+private actor InterruptedTransport: Transport {
+  let server: Ranges
+  private var failures: [Error]
+  private(set) var requests = [String]()
+  private(set) var successes = [String]()
+  private let threshold: Int
+
+  init(_ data: Data, failures: [Error], at offset: Int = 0) {
+    server = Ranges(data, change: false, seeking: true)
+    self.failures = failures
+    threshold = offset
+  }
+
+  func send(_ request: URLRequest, limit: Int) async throws -> Reply {
+    let range = request.value(forHTTPHeaderField: "Range") ?? "HEAD"
+    requests.append(range)
+    if range != "HEAD" {
+      let offset = try XCTUnwrap(Int(range.dropFirst(6).prefix { $0 != "-" }))
+      XCTAssertEqual(request.value(forHTTPHeaderField: "If-Range"), "\"v1\"")
+      XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer fixture")
+      if offset >= threshold, !failures.isEmpty { throw failures.removeFirst() }
+    }
+    let reply = try await server.send(request, limit: limit)
+    successes.append(range)
+    return reply
+  }
+}
+
+extension DownloadTests {
+  @MainActor func testPlaybackRecoveryDeliversTheMissingBlockToTheSameItem() async throws {
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".flac")
+    defer { try? FileManager.default.removeItem(at: url) }
+    try writeFLAC(to: url, seconds: 60)
+    let bytes = try Data(contentsOf: url)
+    XCTAssertGreaterThan(bytes.count, 3 * 512 * 1024)
+    let transport = InterruptedTransport(bytes, failures: [
+      URLError(.notConnectedToInternet), URLError(.networkConnectionLost), SonoraError.serviceUnavailable
+    ], at: 1 << 20)
+    let client = SonoraClient(transport: transport, store: TestSession())
+    let item = try await client.startingItem(for: testTrack(size: bytes.count, seconds: 60))
+    let player = AVPlayer()
+    player.isMuted = true
+    player.automaticallyWaitsToMinimizeStalling = false
+    item.preferredForwardBufferDuration = 6
+    player.replaceCurrentItem(with: item)
+    defer { player.pause(); player.replaceCurrentItem(with: nil) }
+    player.play()
+    let missing = "bytes=1048576-1572863"
+    let deadline = ContinuousClock.now.advanced(by: .seconds(6))
+    while ContinuousClock.now < deadline, item.status != .failed {
+      if await transport.requests.contains(missing), player.currentTime().seconds > 0.1 { break }
+      try await Task.sleep(for: .milliseconds(20))
+    }
+    player.pause()
+    let retryDeadline = ContinuousClock.now.advanced(by: .seconds(4))
+    while ContinuousClock.now < retryDeadline, item.status != .failed {
+      if await transport.successes.contains(missing) { break }
+      try await Task.sleep(for: .milliseconds(25))
+    }
+    XCTAssertEqual(player.rate, 0, "Restoring the buffer must respect Pause")
+    let requests = await transport.requests
+    let delivered = await transport.successes
+    XCTAssertEqual(requests.filter { $0 == "HEAD" }.count, 1)
+    XCTAssertGreaterThanOrEqual(requests.filter { $0 == missing }.count, 4)
+    XCTAssertTrue(delivered.contains(missing), "The range ended with the outage")
+    XCTAssertTrue(player.currentItem === item)
+    XCTAssertGreaterThan(player.currentTime().seconds, 0.1)
+  }
+
+  func testPlaybackRecoveryStopsAtRefusalVersionChangeAndInvalidResponses() async throws {
+    let data = Data(repeating: 8, count: 100)
+    for terminal in [SonoraError.forbidden, .signInRequired, .streamChanged, .invalidResponse,
+                     .invalidRange, .notFound, .rateLimited(retryAfter: 30)] {
+      let transport = InterruptedTransport(data, failures: [URLError(.notConnectedToInternet), terminal])
+      let client = SonoraClient(transport: transport, store: TestSession())
+      let info = try await client.streamInfo(for: testTrack(size: data.count))
+      do {
+        _ = try await client.read(5..<10, from: info, forPlayback: true)
+        XCTFail("Terminal errors cannot be retried")
+      } catch {
+        XCTAssertEqual(error as? SonoraError, terminal)
+      }
+      let sent = await transport.requests
+      XCTAssertEqual(sent, ["HEAD", "bytes=5-9", "bytes=5-9"])
+    }
+  }
+
+  func testPlaybackRecoveryCancelsAndCannotCrossSessions() async throws {
+    let data = Data(repeating: 4, count: 100)
+    for replace in [false, true] {
+      let store = StartupStore()
+      let transport = InterruptedTransport(data, failures: [URLError(.notConnectedToInternet)])
+      let client = SonoraClient(transport: transport, store: store)
+      let info = try await client.streamInfo(for: testTrack(size: data.count))
+      let task = Task { try await client.read(5..<10, from: info, forPlayback: true) }
+      for _ in 0..<100 {
+        if await transport.requests.count >= 2 { break }
+        try await Task.sleep(for: .milliseconds(5))
+      }
+      if replace { store.save(Session(token: "replacement", expires: .distantFuture)) }
+      else { task.cancel() }
+      do { _ = try await task.value; XCTFail("An obsolete range was delivered") }
+      catch { XCTAssertTrue(error is CancellationError) }
+      let sent = await transport.requests
+      XCTAssertEqual(sent, ["HEAD", "bytes=5-9"])
+    }
+  }
+
+  func testPlaybackRecoveryHasALimitAndDirectReadsKeepTheirPolicy() async throws {
+    let data = Data(repeating: 5, count: 100)
+    for playback in [false, true] {
+      let transport = InterruptedTransport(data, failures: Array(repeating: URLError(.notConnectedToInternet), count: 12))
+      let client = SonoraClient(transport: transport, store: TestSession())
+      let info = try await client.streamInfo(for: testTrack(size: data.count))
+      do {
+        if playback { _ = try await client.read(5..<10, from: info, forPlayback: true) }
+        else { _ = try await client.read(5..<10, from: info) }
+        XCTFail("An unavailable range must eventually fail")
+      } catch {
+        XCTAssertEqual((error as? URLError)?.code, .notConnectedToInternet)
+      }
+      let sent = await transport.requests
+      XCTAssertEqual(sent.filter { $0 == "bytes=5-9" }.count, playback ? 10 : 1)
+    }
+  }
+}

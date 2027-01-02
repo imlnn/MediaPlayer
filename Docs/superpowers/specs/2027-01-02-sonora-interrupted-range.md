@@ -1,0 +1,9 @@
+# Keep a FLAC stream open across brief network outages
+
+The player can hold the final second of contiguous audio, but it also needs the missing bytes to arrive. On a synthetic 30-second FLAC a single offline error at 1 MiB ended the loader request. Nine seconds later AVPlayer was still ready and paused, and the missing range had never been requested again. Trackfold's fallback for a stuck item has to reopen the recording and rebuild its timing index.
+
+When the network drops during playback, recover the interrupted byte range on the same AVPlayerItem. Continue playing buffered audio. Keep the existing one-second hold, automatic resume at four seconds or the end of the song, manual pause, queue identity and output. A short outage should recover within the existing 12-second stall window. Keep the fallback available for longer failures. Never seek, advance the queue or start the player from the loader.
+
+Retry only temporary network errors and transient upstream failures. Limit retries by attempt count and elapsed time, allow cancellation while waiting, and keep the existing limit for HTTP 429. Use the same stream information on every attempt. Revalidate the session and ETag, stop after a change, malformed range or refusal, and do not send a new HEAD request. Never switch accounts. Direct range consumers, downloads, the initial header check, Pi commands and public method signatures keep their current contracts.
+
+Verify that AVPlayer actually receives the interrupted range after multiple failed attempts, including the precise reader. Check intentional pause and removal, replaced sessions, changed files, refusals, bounded failure, and a real player progressing beyond its original buffer. Compare the same FLAC and outage timings before and after the change. Verify both SDK copies, the package for app developers and Trackfold on macOS and iOS.

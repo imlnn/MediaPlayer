@@ -235,31 +235,53 @@ public actor SonoraClient {
   }
   /// Reads one half-open range of at most 1 MiB, verifying the original version.
   public func read(_ range: Range<Int64>, from info: StreamInfo) async throws -> Data {
+    try await read(range, from: info, forPlayback: false)
+  }
+
+  // Keep the pending AVFoundation request alive while buffered audio plays.
+  // Reuse readOnce so every attempt checks the original session and file.
+  func read(_ range: Range<Int64>, from info: StreamInfo, forPlayback: Bool) async throws -> Data {
     guard range.lowerBound >= 0, range.upperBound <= info.size, !range.isEmpty,
       range.count <= 1 << 20
     else { throw SonoraError.invalidRange }
+    let deadline = ContinuousClock.now.advanced(by: .seconds(10))
     var retries = 0
     while true {
       do {
         return try await readOnce(range, from: info)
       } catch {
-        guard retries < 2 else { throw error }
-        var delay = 250 << retries
-        switch error {
-        case SonoraError.rateLimited(let seconds):
-          if let seconds {
-            guard (0...5).contains(seconds) else { throw error }
-            delay = max(delay, seconds * 1000)
-          }
-        case let network as URLError
-        where [.networkConnectionLost, .timedOut].contains(network.code):
-          break
-        default:
-          throw error
-        }
+        guard let delay = Self.rangeRetryDelay(error, retries: retries, forPlayback: forPlayback)
+        else { throw error }
+        // Leave time for Trackfold's 12-second stall recovery. This limits
+        // new attempts, not the lifetime of an already running URL request.
+        if forPlayback, ContinuousClock.now.advanced(by: delay) >= deadline { throw error }
+        try await Task.sleep(for: delay)
+        if forPlayback, ContinuousClock.now >= deadline { throw error }
         retries += 1
-        try await Task.sleep(for: .milliseconds(delay))
       }
+    }
+  }
+
+  private static func rangeRetryDelay(
+    _ error: Error, retries: Int, forPlayback: Bool
+  ) -> Duration? {
+    guard retries < (forPlayback ? 9 : 2) else { return nil }
+    let delay = Duration.milliseconds(250 << min(retries, 2))
+    switch error {
+    case SonoraError.rateLimited(let seconds):
+      guard retries < 2, (0...5).contains(seconds ?? 0) else { return nil }
+      return max(delay, .seconds(seconds ?? 0))
+    case let network as URLError:
+      switch network.code {
+      case .networkConnectionLost, .timedOut: return delay
+      case .notConnectedToInternet, .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed:
+        return forPlayback ? delay : nil
+      default: return nil
+      }
+    case SonoraError.serviceUnavailable, SonoraError.server(500),
+         SonoraError.server(502), SonoraError.server(504):
+      return forPlayback ? delay : nil
+    default: return nil
     }
   }
 

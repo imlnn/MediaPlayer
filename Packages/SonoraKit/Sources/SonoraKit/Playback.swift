@@ -147,7 +147,7 @@ private final class StreamLoader: NSObject, AVAssetResourceLoaderDelegate, @unch
       do {
         if let notBefore, notBefore > .now { try await Task.sleep(until: notBefore, clock: .continuous) }
         try Task.checkCancellation()
-        result = .success(try await client.read(offset..<next, from: info))
+        result = .success(try await client.read(offset..<next, from: info, forPlayback: true))
       } catch {
         result = .failure(error)
       }
