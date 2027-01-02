@@ -121,7 +121,10 @@ final class SonoraPlayer: ObservableObject {
     // Row IDs are local to a queue. Retire gestures for the previous ordering
     // before preparing audio, even when the new row has the same song ID.
     @Published private(set) var queue: PlaybackQueue<SonoraTrack>? {
-        didSet { queueRevision = UUID() }
+        didSet {
+            queueRevision = UUID()
+            cancelNextOpening()
+        }
     }
     private(set) var queueRevision = UUID()
     @Published var query = ""
@@ -155,6 +158,8 @@ final class SonoraPlayer: ObservableObject {
 
     private var player: AVPlayer
     private var engineObservations = Set<AnyCancellable>()
+    private typealias Opening = Task<AVPlayerItem?, Never>
+    private var nextOpening: (id: Int, task: Opening)?
     private var isStream = false
     private var sequentialFile: SequentialFLAC?
     private var seekPreparation: (item: AVPlayerItem, task: Task<Void, Never>)?
@@ -353,6 +358,7 @@ final class SonoraPlayer: ObservableObject {
                       let raw = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
                       let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
                 if type == .began {
+                    cancelNextOpening()
                     if isPreparing {
                         stop(keeping: playbackTime.value)
                         wantsPlayback = true
@@ -752,7 +758,13 @@ final class SonoraPlayer: ObservableObject {
         nowPlaying = nil
     }
 
+    private func cancelNextOpening() {
+        nextOpening?.task.cancel()
+        nextOpening = nil
+    }
+
     private func cancelPlaybackIntent() {
+        cancelNextOpening()
 #if DEBUG
         startup = nil
 #endif
@@ -803,7 +815,7 @@ final class SonoraPlayer: ObservableObject {
 
     private func prepareCurrent(
         at position: TimeInterval = 0, attempt: Int = 0,
-        recovery: SonoraClient.StreamRecovery? = nil
+        recovery: SonoraClient.StreamRecovery? = nil, opening: Opening? = nil
     ) async {
         guard isSelected, hasLibrary, let current else { return }
 #if DEBUG
@@ -824,6 +836,7 @@ final class SonoraPlayer: ObservableObject {
         isStream = file == nil
         let sequential = position == 0 ? file.flatMap(SequentialFLAC.init) : nil
         let task = Task {
+            defer { opening?.cancel() }
             try Task.checkCancellation()
             if let sequential {
                 let item = AVPlayerItem(url: sequential.url)
@@ -832,7 +845,16 @@ final class SonoraPlayer: ObservableObject {
             }
             if let file { return try SonoraClient.downloadedItem(at: file) }
             guard connected else { throw SonoraFailure.offline }
+            var prepared: AVPlayerItem?
+            if let opening {
+                prepared = await withTaskCancellationHandler {
+                    await opening.value
+                } onCancel: { opening.cancel() }
+                try Task.checkCancellation()
+            }
+            // Access may have expired while the opening was in flight.
             try await checkLocalSession()
+            if let prepared { return prepared }
             if let recovery {
                 return try await recovery.item(for: current, fromStart: position == 0)
             }
@@ -904,11 +926,40 @@ final class SonoraPlayer: ObservableObject {
         } else if seconds > 0, let buffer, !buffer.reachesEnd, buffer.remaining <= 1,
                   player.timeControlStatus != .paused {
             holdStream()
+        } else if seconds > 0, buffer?.reachesEnd == true, let duration,
+                  seconds < duration, duration - seconds <= 5, player.timeControlStatus == .playing {
+            prepareNextStream()
         }
+    }
+
+    private func prepareNextStream() {
+        guard nextOpening == nil, connected, let index = naturalNextIndex,
+              let entry = queue?.entries[index], onlineTracks[entry.track.id]?.size == entry.track.size,
+              jobs[entry.track.id] == nil, localFile(entry.track) == nil else { return }
+
+        // Keep even a failed attempt until the transition. A timer tick must
+        // never turn a temporary failure into a loop of speculative requests.
+        let task = Task { [weak self, source, sessionID] () -> AVPlayerItem? in
+            do {
+                try Task.checkCancellation()
+                guard try await source.hasSession() else { return nil }
+                try Task.checkCancellation()
+                return try await source.prepare(entry.track, fromStart: true)
+            } catch {
+                guard !Task.isCancelled, self?.sessionID == sessionID else { return nil }
+                switch error as? SonoraFailure {
+                case .forbidden, .signInRequired: self?.report(error)
+                default: break
+                }
+                return nil
+            }
+        }
+        nextOpening = (entry.id, task)
     }
 
     private func holdStream() {
         guard isStream, wantsPlayback, !isPreparing, !isInterrupted, waitingSince == nil else { return }
+        cancelNextOpening()
         waitingSince = .now
         isBuffering = true
         player.pause()
@@ -924,6 +975,7 @@ final class SonoraPlayer: ObservableObject {
 
     private func reconnect(using recovery: SonoraClient.StreamRecovery? = nil) {
         guard isSelected, wantsPlayback, !isInterrupted, retry == nil else { return }
+        cancelNextOpening()
         // The next preparation removes the old item. Keep its stream identity
         // through subsequent retries, including failures before item creation.
         let original = recovery ?? player.currentItem.flatMap { SonoraClient.StreamRecovery(item: $0) }
@@ -1025,25 +1077,43 @@ final class SonoraPlayer: ObservableObject {
         }
     }
 
+    private func stepIndex(_ delta: Int) -> Int? {
+        guard let queue else { return nil }
+        let next = queue.index + delta
+        if queue.entries.indices.contains(next) { return next }
+        guard mode.repeatMode == .queue else { return nil }
+        let count = queue.entries.count
+        return (next + count) % count
+    }
+
+    private var naturalNextIndex: Int? {
+        mode.repeatMode == .one ? queue?.index : stepIndex(1)
+    }
+
+    private func playEntry(_ index: Int) async {
+        guard let entry = queue?.entries[index] else { return }
+        // Transfer ownership before selection invalidates the previous order.
+        var opening: Opening?
+        if nextOpening?.id == entry.id, localFile(entry.track) == nil {
+            opening = nextOpening?.task
+            nextOpening = nil
+        }
+        queue?.select(index)
+        await prepareCurrent(opening: opening)
+    }
+
     func finished(_ item: AVPlayerItem) async {
-        guard isSelected, !isPreparing, item === player.currentItem else { return }
-        if mode.repeatMode == .one { await prepareCurrent() }
-        else { await step(1) }
+        guard isSelected, hasLibrary, wantsPlayback, !isInterrupted,
+              !isPreparing, item === player.currentItem else { return }
+        if let next = naturalNextIndex { await playEntry(next) }
+        else { stop() }
     }
 
     func step(_ delta: Int) async {
-        guard isSelected, hasLibrary, let queue, delta == -1 || delta == 1 else { return }
-        let count = queue.entries.count
-        let next = queue.index + delta
-        if queue.entries.indices.contains(next) {
-            self.queue?.select(next)
-        } else if mode.repeatMode == .queue {
-            self.queue?.select((next + count) % count)
-        } else {
-            if delta < 0 { seek(0) } else { stop() }
-            return
-        }
-        await prepareCurrent()
+        guard isSelected, hasLibrary, queue != nil, delta == -1 || delta == 1 else { return }
+        if let next = stepIndex(delta) { await playEntry(next) }
+        else if delta < 0 { seek(0) }
+        else { stop() }
     }
 
     func enqueue(_ track: SonoraTrack, at placement: QueuePlacement) {
@@ -1056,8 +1126,7 @@ final class SonoraPlayer: ObservableObject {
     func playUpcoming(id: Int, revision: UUID) async {
         guard isSelected, hasLibrary, revision == queueRevision,
               let index = queue?.upcoming.firstIndex(where: { $0.id == id }) else { return }
-        queue?.select(index)
-        await prepareCurrent()
+        await playEntry(index)
     }
 
     func moveUpcoming(from offsets: IndexSet, to destination: Int, revision: UUID) {
@@ -1167,6 +1236,7 @@ final class SonoraPlayer: ObservableObject {
     }
 
     func seek(_ seconds: TimeInterval) {
+        cancelNextOpening()
         let position = PlaybackProgress.normalizedTime(seconds, duration: duration)
         let time = CMTime(seconds: position, preferredTimescale: 600)
         var resume = false

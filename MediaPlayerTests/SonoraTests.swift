@@ -193,6 +193,9 @@ private final class FakeMusicSource: SonoraSource {
 
     var streamRejection: SonoraFailure?
     var simulatedStream = false
+    var delayNext = false
+    var lateCancellation: Bool?
+    var rejectNext = false
     var failStarts = 0
     var demoStream: SonoraClient?
     var useBuffer = false
@@ -231,6 +234,13 @@ private final class FakeMusicSource: SonoraSource {
     func prepare(_ track: SonoraTrack, fromStart: Bool = true) async throws -> AVPlayerItem {
         requests.append(track.id)
         try checkRequest()
+        if delayNext {
+            delayNext = false
+            await withCheckedContinuation { gate = $0 }
+            lateCancellation = Task.isCancelled
+            if Task.isCancelled { throw SonoraFailure.forbidden }
+        }
+        if rejectNext { throw SonoraFailure.forbidden }
         if failStarts > 0 {
             failStarts -= 1
             throw URLError(.notConnectedToInternet)
@@ -297,6 +307,227 @@ struct SonoraTests {
         let model = SonoraPlayer(source: source, player: engine, root: root)
         model.isSelected = true
         return (model, source, engine)
+    }
+
+    @Test(arguments: ["next", "jump", "wrap", "repeat", "shuffle"])
+    func nextOpeningUsesOnlyTheAudibleQueueOrder(action: String) async throws {
+        let (model, source, player, system) = try systemFixture()
+        await model.refresh()
+        source.useBuffer = true
+        let tracks = source.tracks + [source.tracks[0]]
+        await model.play(tracks, at: action == "wrap" ? 3 : 0)
+        if action == "wrap" { model.setMode(PlaybackMode(repeatMode: .queue)) }
+        if action == "repeat" { model.setMode(PlaybackMode(repeatMode: .one)) }
+        if action == "shuffle" { model.setMode(PlaybackMode(shuffle: true)) }
+        let queue = try #require(model.queue)
+        let expected = action == "repeat" ? queue.current : (queue.upcoming.first ?? queue.entries[0])
+        let first = try #require(player.currentItem as? BufferedItem)
+        player.clock.withLock { $0 = 16 }
+        first.buffer([(14, 20)])
+        try await waitForCondition { source.requests.count >= 3 }
+        try await Task.sleep(for: .milliseconds(310))
+        #expect(player.currentItem === first)
+        #expect(model.queue?.current.id == queue.current.id)
+        #expect(source.audioActivations == 1 && system.starts == 1)
+        #expect(!model.isPreparing && !model.isBuffering)
+        #expect(player.rate == 1)
+        #expect(source.requests == ["library", queue.current.track.id, expected.track.id])
+        player.clock.withLock { $0 = 0 }
+        if action == "jump" { await model.playUpcoming(id: expected.id, revision: model.queueRevision) }
+        else { await model.finished(first) }
+        #expect(model.queue?.current.id == expected.id)
+        #expect(player.currentItem !== first)
+        #expect(source.requests == ["library", queue.current.track.id, expected.track.id])
+        #expect(player.rate == 1 && source.audioActivations == 2)
+        #expect(model.playbackTime.value == 0)
+        await model.disconnect()
+    }
+
+    @Test func onlyAContiguousEndWithinFiveSecondsCanWarmTheNextStream() async throws {
+        let (model, source, player, _) = try systemFixture()
+        await model.refresh()
+        source.useBuffer = true
+        await model.play(source.tracks, at: 0)
+        let first = try #require(player.currentItem as? BufferedItem)
+        player.clock.withLock { $0 = 14.5 }
+        first.buffer([(10, 20)])
+        try await waitForCondition { model.playbackTime.value == 14.5 }
+        #expect(source.requests == ["library", "t-1"])
+        first.buffer([(14, 18), (18.5, 20)])
+        player.clock.withLock { $0 = 16 }
+        try await waitForCondition { model.playbackTime.value == 16 }
+        #expect(source.requests == ["library", "t-1"])
+        first.buffer([(14, 18), (18, 20)])
+        try await waitForCondition { source.requests.count == 3 }
+        #expect(source.requests == ["library", "t-1", "t-2"])
+        await model.disconnect()
+    }
+
+    @Test func endArrivingAfterPauseCannotAdvanceOrStartAudio() async throws {
+        let (model, source, player, _) = try systemFixture()
+        await model.refresh()
+        source.useBuffer = true
+        await model.play(source.tracks, at: 0)
+        let first = try #require(player.currentItem as? BufferedItem)
+        model.toggle()
+        player.clock.withLock { $0 = 19 }
+        first.buffer([(15, 20)])
+        try await waitForCondition { model.playbackTime.value == 19 }
+        await model.finished(first)
+        #expect(player.rate == 0 && player.currentItem === first)
+        #expect(model.queue?.current.id == 0)
+        #expect(source.requests == ["library", "t-1"])
+        await model.disconnect()
+    }
+
+    @Test(arguments: ["pause", "handoffPause", "seek", "remove", "refresh", "replace", "leave", "logout"])
+    func abandonedOpeningCannotAlterThePlayer(action: String) async throws {
+        let (model, source, player, _) = try systemFixture()
+        await model.refresh()
+        source.useBuffer = true
+        await model.play(source.tracks, at: 0)
+        let first = try #require(player.currentItem as? BufferedItem)
+        source.delayNext = true
+        player.clock.withLock { $0 = 17 }
+        first.buffer([(14, 20)])
+        try await waitForCondition { source.gate != nil }
+        let gate = try #require(source.gate)
+        player.clock.withLock { $0 = 0 }
+        var transition: Task<Void, Never>?
+        switch action {
+        case "pause": model.toggle()
+        case "handoffPause":
+            transition = Task { await model.finished(first) }
+            try await waitForCondition { model.isPreparing }
+            model.toggle()
+        case "seek": model.seek(0)
+        case "remove": model.removeUpcoming(ids: [1], revision: model.queueRevision)
+        case "refresh": await model.refresh()
+        case "replace": await model.play(source.tracks, at: 0)
+        case "leave": model.leave()
+        default:
+            await model.disconnect()
+            source.active = true
+            await model.refresh()
+            model.isSelected = true
+            await model.play(source.tracks, at: 0)
+        }
+        let current = player.currentItem
+        let starts = source.audioActivations
+        let rate = player.rate
+        gate.resume()
+        await transition?.value
+        try await waitForCondition { source.lateCancellation != nil }
+        #expect(source.lateCancellation == true)
+        #expect(player.currentItem === current)
+        #expect(player.rate == rate && source.audioActivations == starts)
+        #expect(model.errorMessage == nil)
+        #expect(model.connected)
+        if action == "remove" {
+            await model.finished(first)
+            #expect(model.current?.id == "t-3")
+        }
+        await model.disconnect()
+    }
+
+    @Test func advancingJoinsThePendingOpeningOnceAndRepeatsAccessChecks() async throws {
+        let (model, source, player, _) = try systemFixture()
+        await model.refresh()
+        source.useBuffer = true
+        await model.play(source.tracks, at: 0)
+        let first = try #require(player.currentItem as? BufferedItem)
+        source.delayNext = true
+        player.clock.withLock { $0 = 16 }
+        first.buffer([(15, 20)])
+        try await waitForCondition { source.gate != nil }
+        let gate = try #require(source.gate)
+        let advance = Task { await model.step(1) }
+        try await waitForCondition { model.isPreparing }
+        player.clock.withLock { $0 = 0 }
+        source.active = false
+        gate.resume()
+        await advance.value
+        #expect(source.requests == ["library", "t-1", "t-2"])
+        #expect(source.audioActivations == 1)
+        #expect(!model.connected)
+        #expect(player.rate == 0 && player.currentItem == nil)
+        await model.disconnect()
+    }
+
+    @Test func nextOpeningFailureDoesNotInterruptMusicOrRetryOnEveryTick() async throws {
+        let (model, source, player, _) = try systemFixture()
+        await model.refresh()
+        source.useBuffer = true
+        await model.play(source.tracks, at: 0)
+        let first = try #require(player.currentItem as? BufferedItem)
+        source.failStarts = 1
+        player.clock.withLock { $0 = 17 }
+        first.buffer([(15, 20)])
+        try await waitForCondition { source.failStarts == 0 }
+        try await Task.sleep(for: .milliseconds(550))
+        #expect(source.requests == ["library", "t-1", "t-2"])
+        #expect(model.errorMessage == nil && !model.isBuffering)
+        #expect(player.currentItem === first && player.rate == 1)
+        player.clock.withLock { $0 = 0 }
+        await model.finished(first)
+        #expect(source.requests == ["library", "t-1", "t-2", "t-2"])
+        #expect(player.rate == 1 && model.current?.id == "t-2")
+        await model.disconnect()
+    }
+
+    @Test func accessDeniedDuringNextOpeningClearsOnlyTheCurrentSession() async throws {
+        let (model, source, player, _) = try systemFixture()
+        await model.refresh()
+        source.useBuffer = true
+        await model.play(source.tracks, at: 0)
+        let first = try #require(player.currentItem as? BufferedItem)
+        source.rejectNext = true
+        player.clock.withLock { $0 = 16 }
+        first.buffer([(15, 20)])
+        try await waitForCondition { !model.connected }
+        #expect(model.queue == nil && player.currentItem == nil)
+        #expect(player.rate == 0)
+        #expect(model.errorMessage?.contains("access") == true)
+    }
+
+    @Test(arguments: ["before", "during", "local"])
+    func aDownloadedFileAlwaysWinsAtTheBoundary(when: String) async throws {
+        let root = storage()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (model, source, player, _) = try systemFixture(root: root)
+        let bytes = try testRecording(seconds: 20)
+        source.recording = bytes
+        source.tracks = try edition(size: bytes.count)
+        await model.refresh()
+        // The edition fixture uses the supplied FLAC size for its first song.
+        let tracks = when == "local" ? [source.tracks[0], source.tracks[1]] : [source.tracks[1], source.tracks[0]]
+        source.useBuffer = true
+        if when == "before" { await model.download([tracks[1]]) }
+        if when == "local" { await model.download([tracks[0]]) }
+        await model.play(tracks, at: 0)
+        let first = try #require(player.currentItem)
+        player.clock.withLock { $0 = 17 }
+        (first as? BufferedItem)?.buffer([(15, 20)])
+        try await waitForCondition { model.playbackTime.value == 17 }
+        if when == "local" {
+            #expect(source.requests == ["library"])
+            await model.disconnect()
+            return
+        }
+        if when == "during" {
+            try await waitForCondition { source.requests.count == 3 }
+            await model.download([tracks[1]])
+        } else {
+            #expect(source.requests == ["library", tracks[0].id])
+        }
+        let file = try #require(model.localFile(tracks[1]))
+        let before = source.requests
+        player.clock.withLock { $0 = 0 }
+        await model.finished(first)
+        #expect((player.currentItem?.asset as? AVURLAsset)?.url == file)
+        #expect(source.requests == before)
+        #expect(player.rate == 1)
+        await model.disconnect()
     }
 
     @Test func theLastSecondWaitsForContiguousAudioAndResumesWithoutATap() async throws {
